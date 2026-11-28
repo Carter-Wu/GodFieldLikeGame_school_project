@@ -169,7 +169,7 @@ export function ClassSelect({
                   type="button"
                   className="lobby-account-btn"
                   onClick={onOpenAccount}
-                  title={`${account.email} · Account settings`}
+                  title={`${account.email || account.username} · Account settings`}
                 >
                   <PlayerAvatar url={account.avatarUrl} className="sm" />
                   <span className="lobby-account-name">{account.username}</span>
