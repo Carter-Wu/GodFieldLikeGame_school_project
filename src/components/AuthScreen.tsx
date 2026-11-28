@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { logIn, signUp } from "../online/authApi.ts";
+import { setRememberMe } from "../online/supabaseClient.ts";
 
 const MIN_PASSWORD = 6; // Supabase Auth's default minimum
 
@@ -17,6 +18,7 @@ export function AuthScreen(): ReactElement {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -57,6 +59,7 @@ export function AuthScreen(): ReactElement {
       return setError("Enter your username.");
     }
     setBusy(true);
+    setRememberMe(remember);
     try {
       if (mode === "login") {
         await logIn(trimmedName, password);
@@ -155,6 +158,10 @@ export function AuthScreen(): ReactElement {
                 <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
               </label>
             ) : null}
+            <label className="title-remember">
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+              <span>Remember me</span>
+            </label>
             {error ? <p className="auth-error">{error}</p> : null}
             {notice ? <p className="auth-notice">{notice}</p> : null}
             <button type="submit" className="title-submit" disabled={busy}>

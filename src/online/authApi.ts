@@ -114,7 +114,9 @@ export async function setEmail(email: string): Promise<{ pending: boolean }> {
 }
 
 export async function logOut(): Promise<void> {
-  const { error } = await supabase.auth.signOut();
+  // "local": only this tab/browser. The default ("global") would also end
+  // the account's remembered logins on every other device.
+  const { error } = await supabase.auth.signOut({ scope: "local" });
   if (error) throw new Error(error.message);
 }
 

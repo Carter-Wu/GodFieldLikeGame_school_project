@@ -3276,6 +3276,25 @@ body {
   box-shadow: 0 0 0 3px rgba(217, 190, 132, 0.12);
 }
 
+.title-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 2px;
+  cursor: pointer;
+  font-size: 14px;
+  color: rgba(217, 190, 132, 0.8);
+  user-select: none;
+}
+
+.title-remember input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--title-gold);
+  cursor: pointer;
+}
+
 .title-submit {
   display: block;
   width: 100%;
