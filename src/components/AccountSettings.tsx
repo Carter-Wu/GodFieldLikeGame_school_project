@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactElement, type ReactNode } from "react";
-import { changePassword, type Account } from "../online/authApi.ts";
+import { changePassword, setEmail, type Account } from "../online/authApi.ts";
 import {
   changeUsername,
   fetchUsernameChangeStatus,
@@ -57,7 +57,7 @@ function memberSince(iso: string | null): string | null {
 /**
  * Account settings screen (React shell), styled like the lobby: a profile
  * card on the left (clickable picture, name, record) and settings panels on
- * the right (display name, password, sound, log out).
+ * the right (display name, email, password, sound, log out).
  */
 export function AccountSettings({ account, history, onBack, onLogout }: AccountSettingsProps): ReactElement {
   return (
@@ -84,6 +84,7 @@ export function AccountSettings({ account, history, onBack, onLogout }: AccountS
         <ProfileCard account={account} history={history} />
         <div className="account-panels">
           <DisplayNamePanel account={account} />
+          <EmailPanel account={account} />
           <PasswordPanel account={account} />
           <SoundPanel />
           <Panel title="Session" subtitle="Log out of Zenkake on this browser tab.">
@@ -185,7 +186,7 @@ function ProfileCard({ account, history }: { account: Account; history: MatchHis
       <StatusLine status={status} />
 
       <div className="account-card-name">{account.username}</div>
-      <div className="account-card-email">{account.email}</div>
+      <div className={`account-card-email${account.email ? "" : " none"}`}>{account.email || "No email added"}</div>
       {since ? <div className="account-card-since">Member since {since}</div> : null}
 
       <div className="account-record" aria-label="PvP record">
@@ -304,6 +305,70 @@ function DisplayNamePanel({ account }: { account: Account }): ReactElement {
   );
 }
 
+// --- Email ----------------------------------------------------------------
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function EmailPanel({ account }: { account: Account }): ReactElement {
+  const [email, setEmailInput] = useState(account.email);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<Status>(null);
+  const trimmed = email.trim();
+  const unchanged = trimmed.toLowerCase() === account.email.toLowerCase();
+
+  const submit = async (event: FormEvent): Promise<void> => {
+    event.preventDefault();
+    if (busy || unchanged) return;
+    setStatus(null);
+    if (!EMAIL_PATTERN.test(trimmed)) return setStatus({ kind: "error", text: "That email doesn't look right." });
+    setBusy(true);
+    try {
+      const { pending } = await setEmail(trimmed);
+      setStatus(
+        pending
+          ? { kind: "notice", text: `Almost done: click the link we sent to ${trimmed} to confirm it.` }
+          : { kind: "notice", text: account.email ? "Email updated." : "Email added." },
+      );
+    } catch (err) {
+      setStatus({ kind: "error", text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Panel
+      title="Email"
+      subtitle={
+        account.email
+          ? "Helps with account recovery if you ever forget your password. Never shown to other players."
+          : "Optional. Adding an email helps with account recovery if you ever forget your password. Never shown to other players."
+      }
+    >
+      <form className="account-inline-form" onSubmit={(e) => void submit(e)}>
+        <label className="auth-field account-grow">
+          <span>Email</span>
+          <input
+            type="email"
+            autoComplete="email"
+            placeholder="you@example.com"
+            required
+            value={email}
+            onChange={(e) => setEmailInput(e.target.value)}
+          />
+        </label>
+        <button type="submit" className="lobby-btn account-save" disabled={busy || unchanged || !trimmed}>
+          {busy ? "Saving…" : account.email ? "Update" : "Add email"}
+        </button>
+      </form>
+      {account.pendingEmail ? (
+        <p className="account-email-pending">Waiting for you to confirm {account.pendingEmail} (check your inbox).</p>
+      ) : null}
+      <StatusLine status={status} />
+    </Panel>
+  );
+}
+
 // --- Password -------------------------------------------------------------
 
 function PasswordPanel({ account }: { account: Account }): ReactElement {
@@ -324,7 +389,7 @@ function PasswordPanel({ account }: { account: Account }): ReactElement {
     if (next === current) return fail("The new password must be different from the current one.");
     setBusy(true);
     try {
-      await changePassword(account.email, current, next);
+      await changePassword(account.loginEmail, current, next);
       setCurrent("");
       setNext("");
       setConfirm("");
@@ -340,7 +405,7 @@ function PasswordPanel({ account }: { account: Account }): ReactElement {
     <Panel title="Password" subtitle={`Use at least ${MIN_PASSWORD} characters.`}>
       <form onSubmit={(e) => void submit(e)}>
         {/* For password managers: which account this form belongs to. */}
-        <input type="email" autoComplete="username" value={account.email} readOnly hidden />
+        <input type="text" autoComplete="username" value={account.username} readOnly hidden />
         <label className="auth-field">
           <span>Current password</span>
           <input

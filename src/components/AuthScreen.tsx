@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { logIn, signUp } from "../online/authApi.ts";
+import { setRememberMe } from "../online/supabaseClient.ts";
 
 const MIN_PASSWORD = 6; // Supabase Auth's default minimum
 
@@ -17,6 +18,7 @@ export function AuthScreen(): ReactElement {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -47,18 +49,23 @@ export function AuthScreen(): ReactElement {
     setError(null);
     setNotice(null);
     const trimmedEmail = email.trim();
+    const trimmedName = username.trim();
     if (mode === "signup") {
-      if (username.trim().length < 2) return setError("Pick a username of at least 2 characters.");
+      if (trimmedName.length < 2) return setError("Pick a username of at least 2 characters.");
       if (password.length < MIN_PASSWORD) return setError(`The password needs at least ${MIN_PASSWORD} characters.`);
       if (password !== confirm) return setError("The passwords don't match.");
+      if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) return setError("That email doesn't look right.");
+    } else if (!trimmedName) {
+      return setError("Enter your username.");
     }
     setBusy(true);
+    setRememberMe(remember);
     try {
       if (mode === "login") {
-        await logIn(trimmedEmail, password);
+        await logIn(trimmedName, password);
         // useAuth() picks up the new session and App leaves this screen.
       } else {
-        const { needsConfirmation } = await signUp(trimmedEmail, password, username.trim());
+        const { needsConfirmation } = await signUp(trimmedName, password, trimmedEmail);
         if (needsConfirmation) {
           switchMode("login");
           setNotice(`Account created! Click the link we sent to ${trimmedEmail}, then log in.`);
@@ -107,28 +114,16 @@ export function AuthScreen(): ReactElement {
               </button>
             </div>
             <label className="title-field">
-              <span>Email</span>
+              <span>Username</span>
               <input
-                type="email"
-                autoComplete="email"
+                type="text"
+                autoComplete={mode === "login" ? "username" : "nickname"}
+                maxLength={mode === "signup" ? 20 : undefined}
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
               />
             </label>
-            {mode === "signup" ? (
-              <label className="title-field">
-                <span>Username</span>
-                <input
-                  type="text"
-                  autoComplete="nickname"
-                  maxLength={20}
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                />
-              </label>
-            ) : null}
             <label className="title-field">
               <span>Password</span>
               <input
@@ -151,6 +146,18 @@ export function AuthScreen(): ReactElement {
                 />
               </label>
             ) : null}
+            {mode === "signup" ? (
+              <label className="title-field">
+                <span>
+                  Email <em className="title-optional">(optional)</em>
+                </span>
+                <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+              </label>
+            ) : null}
+            <label className="title-remember">
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+              <span>Remember me</span>
+            </label>
             {error ? <p className="auth-error">{error}</p> : null}
             {notice ? <p className="auth-notice">{notice}</p> : null}
             <button type="submit" className="title-submit" disabled={busy}>
