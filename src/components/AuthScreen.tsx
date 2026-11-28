@@ -47,19 +47,27 @@ export function AuthScreen(): ReactElement {
     setError(null);
     setNotice(null);
     const trimmedEmail = email.trim();
+    const trimmedName = username.trim();
     if (mode === "signup") {
-      if (username.trim().length < 2) return setError("Pick a username of at least 2 characters.");
+      if (trimmedName.length < 2) return setError("Pick a username of at least 2 characters.");
       if (password.length < MIN_PASSWORD) return setError(`The password needs at least ${MIN_PASSWORD} characters.`);
       if (password !== confirm) return setError("The passwords don't match.");
+      if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) return setError("That email doesn't look right.");
+    } else if (!trimmedName) {
+      return setError("Enter your username.");
     }
     setBusy(true);
     try {
       if (mode === "login") {
-        await logIn(trimmedEmail, password);
+        await logIn(trimmedName, password);
         // useAuth() picks up the new session and App leaves this screen.
       } else {
-        const { needsConfirmation } = await signUp(trimmedEmail, password, username.trim());
-        if (needsConfirmation) {
+        const { needsConfirmation } = await signUp(trimmedName, password, trimmedEmail);
+        if (needsConfirmation && !trimmedEmail) {
+          // The project requires email confirmation, which a username-only
+          // account can't do (see authApi.ts).
+          setError("This server requires an email to sign up right now. Add one above and try again.");
+        } else if (needsConfirmation) {
           switchMode("login");
           setNotice(`Account created! Click the link we sent to ${trimmedEmail}, then log in.`);
         }
@@ -107,28 +115,16 @@ export function AuthScreen(): ReactElement {
               </button>
             </div>
             <label className="title-field">
-              <span>Email</span>
+              <span>Username</span>
               <input
-                type="email"
-                autoComplete="email"
+                type="text"
+                autoComplete={mode === "login" ? "username" : "nickname"}
+                maxLength={mode === "signup" ? 20 : undefined}
                 required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
               />
             </label>
-            {mode === "signup" ? (
-              <label className="title-field">
-                <span>Username</span>
-                <input
-                  type="text"
-                  autoComplete="nickname"
-                  maxLength={20}
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                />
-              </label>
-            ) : null}
             <label className="title-field">
               <span>Password</span>
               <input
@@ -149,6 +145,14 @@ export function AuthScreen(): ReactElement {
                   value={confirm}
                   onChange={(e) => setConfirm(e.target.value)}
                 />
+              </label>
+            ) : null}
+            {mode === "signup" ? (
+              <label className="title-field">
+                <span>
+                  Email <em className="title-optional">(optional)</em>
+                </span>
+                <input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} />
               </label>
             ) : null}
             {error ? <p className="auth-error">{error}</p> : null}

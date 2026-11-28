@@ -954,6 +954,17 @@ body {
   overflow-wrap: anywhere;
 }
 
+.account-card-email.none {
+  font-style: italic;
+  color: var(--lb-muted);
+}
+
+.account-email-pending {
+  margin: 10px 0 0;
+  font-size: 14px;
+  color: var(--lb-muted);
+}
+
 .account-card-since {
   margin-top: 6px;
   font-size: 13px;
@@ -3237,6 +3248,13 @@ body {
   letter-spacing: 0.24em;
   text-transform: uppercase;
   color: rgba(217, 190, 132, 0.75);
+}
+
+.title-optional {
+  font-style: normal;
+  letter-spacing: 0.12em;
+  text-transform: none;
+  color: rgba(217, 190, 132, 0.5);
 }
 
 .title-field input {

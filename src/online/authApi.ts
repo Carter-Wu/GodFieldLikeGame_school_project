@@ -1,6 +1,11 @@
-// Player accounts: sign up / log in / log out with email + password
-// (Supabase Auth). The username is kept in the user's metadata and only
-// used for display. The metadata also carries `tutorial_seen`: false on a
+// Player accounts: sign up / log in / log out with a username + password
+// (Supabase Auth). The username is kept in the user's metadata; it's both the
+// display name and the login name (unique, case-insensitive). An email is
+// optional: Supabase Auth needs one, so an account made without one gets a
+// placeholder address (see PLACEHOLDER_EMAIL_DOMAIN) that the app never shows
+// and never mails. Logging in with a username goes through the resolve_login
+// database function (supabase/migrations/*_username_login.sql), which returns
+// the account's login email only for the right password. The metadata also carries `tutorial_seen`: false on a
 // fresh account until the player picks "Start tutorial" or "Skip" (absent on
 // accounts made before the tutorial existed, which aren't asked), and
 // `avatar_url`: the player's profile picture, if they've set one
@@ -9,9 +14,16 @@
 import type { User } from "@supabase/supabase-js";
 import { supabase } from "./supabaseClient.ts";
 
+// Must match the domain in supabase/migrations/*_username_login.sql.
+export const PLACEHOLDER_EMAIL_DOMAIN = "players.zenkake.invalid";
+
+const isPlaceholderEmail = (email: string): boolean => email.toLowerCase().endsWith(`@${PLACEHOLDER_EMAIL_DOMAIN}`);
+
 export interface Account {
   id: string;
-  email: string;
+  email: string; // the player's real email; "" when they haven't added one
+  loginEmail: string; // the address Supabase Auth logs in with (may be the placeholder)
+  pendingEmail: string | null; // an email added but not confirmed yet
   username: string;
   needsTutorialPrompt: boolean; // new account that hasn't answered the tutorial prompt yet
   avatarUrl: string | null; // profile picture; null = the default silhouette
@@ -20,40 +32,85 @@ export interface Account {
 
 export function toAccount(user: User | null | undefined): Account | null {
   if (!user || user.is_anonymous) return null;
-  const email = user.email ?? "";
+  const loginEmail = user.email ?? "";
+  const email = isPlaceholderEmail(loginEmail) ? "" : loginEmail;
+  const pendingEmail = user.new_email && !isPlaceholderEmail(user.new_email) ? user.new_email : null;
   const username = (user.user_metadata?.["username"] as string | undefined) || email.split("@")[0] || "Player";
   const needsTutorialPrompt = user.user_metadata?.["tutorial_seen"] === false;
   const avatarUrl = (user.user_metadata?.["avatar_url"] as string | undefined) || null;
-  return { id: user.id, email, username, needsTutorialPrompt, avatarUrl, createdAt: user.created_at ?? null };
+  return { id: user.id, email, loginEmail, pendingEmail, username, needsTutorialPrompt, avatarUrl, createdAt: user.created_at ?? null };
 }
 
 // Supabase's messages are fine as-is except for a couple of common ones.
 function friendly(message: string): string {
-  if (/invalid login credentials/i.test(message)) return "Wrong email or password.";
+  if (/invalid login credentials/i.test(message)) return "Wrong username or password.";
   if (/email not confirmed/i.test(message)) return "Confirm your email first (check your inbox), then log in.";
-  if (/already registered/i.test(message)) return "An account with that email already exists. Log in instead.";
+  if (/already registered|already been registered/i.test(message)) return "An account with that email already exists.";
+  if (/username is taken/i.test(message)) return "That username is taken. Pick another one.";
+  if (/could not find the function|does not exist/i.test(message)) {
+    return "Username log in isn't set up on the server yet (missing the username login migration).";
+  }
   return message;
 }
 
+// Is this username free? (Case-insensitive; the database has the final say.)
+async function usernameAvailable(username: string): Promise<boolean> {
+  const { data, error } = await supabase.rpc("username_available", { name: username });
+  if (error) throw new Error(friendly(error.message));
+  return data === true;
+}
+
+// email: optional ("" = none, the account gets a placeholder address).
 // Returns needsConfirmation = true when the project requires email
-// confirmation: the account exists but there's no session until the link in
-// the email is clicked.
-export async function signUp(email: string, password: string, username: string): Promise<{ needsConfirmation: boolean }> {
+// confirmation and a real email was given: the account exists but there's no
+// session until the link in the email is clicked.
+export async function signUp(username: string, password: string, email: string): Promise<{ needsConfirmation: boolean }> {
+  if (!(await usernameAvailable(username))) throw new Error(friendly("username is taken"));
   const { data, error } = await supabase.auth.signUp({
-    email,
+    email: email || `${crypto.randomUUID()}@${PLACEHOLDER_EMAIL_DOMAIN}`,
     password,
     options: { data: { username, tutorial_seen: false } },
   });
-  if (error) throw new Error(friendly(error.message));
+  if (error) {
+    // The taken-name trigger surfaces as a generic database error.
+    if (/database error saving new user/i.test(error.message)) throw new Error(friendly("username is taken"));
+    throw new Error(friendly(error.message));
+  }
   // With confirmation on, signing up an already-registered email "succeeds"
   // but returns a user with no identities.
   if (data.user && data.user.identities?.length === 0) throw new Error(friendly("already registered"));
   return { needsConfirmation: !data.session };
 }
 
-export async function logIn(email: string, password: string): Promise<void> {
+// login: a username, or (for accounts that have one) an email.
+export async function logIn(login: string, password: string): Promise<void> {
+  let email = login;
+  if (!login.includes("@")) {
+    const { data, error } = await supabase.rpc("resolve_login", { login, password });
+    if (error) throw new Error(friendly(error.message));
+    if (typeof data !== "string" || !data) throw new Error(friendly("invalid login credentials"));
+    email = data;
+  }
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw new Error(friendly(error.message));
+}
+
+/**
+ * Add (or change) the account's email, through Supabase Auth the same way
+ * sign up handles it: if the project confirms emails, a link goes to the new
+ * address and it takes effect once clicked (returns pending = true);
+ * otherwise it's saved right away.
+ */
+export async function setEmail(email: string): Promise<{ pending: boolean }> {
+  const { data, error } = await supabase.auth.updateUser({ email });
+  if (error) {
+    if (/already|registered|exists/i.test(error.message)) throw new Error("That email is already used by another account.");
+    throw new Error(friendly(error.message));
+  }
+  const pending = Boolean(data.user?.new_email);
+  // Make useAuth pick up the change right away.
+  await supabase.auth.refreshSession();
+  return { pending };
 }
 
 export async function logOut(): Promise<void> {
@@ -72,8 +129,9 @@ export async function markTutorialSeen(): Promise<void> {
 // first by logging in with it again (Supabase's updateUser alone doesn't ask
 // for it), which also counts as a fresh login for projects that require one
 // before a password change.
-export async function changePassword(email: string, currentPassword: string, newPassword: string): Promise<void> {
-  const { error: checkError } = await supabase.auth.signInWithPassword({ email, password: currentPassword });
+// loginEmail: Account.loginEmail.
+export async function changePassword(loginEmail: string, currentPassword: string, newPassword: string): Promise<void> {
+  const { error: checkError } = await supabase.auth.signInWithPassword({ email: loginEmail, password: currentPassword });
   if (checkError) {
     throw new Error(/invalid login credentials/i.test(checkError.message) ? "Your current password is wrong." : checkError.message);
   }
