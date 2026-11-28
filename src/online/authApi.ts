@@ -3,7 +3,7 @@
 // display name and the login name (unique, case-insensitive). An email is
 // optional: Supabase Auth needs one, so an account made without one gets a
 // placeholder address (see PLACEHOLDER_EMAIL_DOMAIN) that the app never shows
-// and never mails. Logging in with a username goes through the resolve_login
+// and never mails; the game server creates those accounts (server/signup.ts). Logging in with a username goes through the resolve_login
 // database function (supabase/migrations/*_username_login.sql), which returns
 // the account's login email only for the right password. The metadata also carries `tutorial_seen`: false on a
 // fresh account until the player picks "Start tutorial" or "Skip" (absent on
@@ -60,16 +60,37 @@ async function usernameAvailable(username: string): Promise<boolean> {
   return data === true;
 }
 
-// email: optional ("" = none, the account gets a placeholder address).
-// Returns needsConfirmation = true when the project requires email
-// confirmation and a real email was given: the account exists but there's no
+// The game server (server/signup.ts) makes username-only accounts.
+const GAME_SERVER_HTTP = (import.meta.env.VITE_COLYSEUS_URL ?? "ws://localhost:2567").replace(/^ws/, "http");
+
+// email: optional ("" = none). Without one, the game server creates the
+// account (with a placeholder email, already confirmed) and we log straight
+// in. With one, it's a normal Supabase sign up; needsConfirmation = true when
+// the project requires email confirmation: the account exists but there's no
 // session until the link in the email is clicked.
 export async function signUp(username: string, password: string, email: string): Promise<{ needsConfirmation: boolean }> {
   if (!(await usernameAvailable(username))) throw new Error(friendly("username is taken"));
+  if (!email) {
+    let res: Response;
+    try {
+      res = await fetch(`${GAME_SERVER_HTTP}/auth/signup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+    } catch {
+      throw new Error("Couldn't reach the game server. Try again in a moment.");
+    }
+    const body = (await res.json().catch(() => ({}))) as { email?: string; error?: string };
+    if (!res.ok || !body.email) throw new Error(body.error ?? "Couldn't create the account. Try again.");
+    const { error } = await supabase.auth.signInWithPassword({ email: body.email, password });
+    if (error) throw new Error(friendly(error.message));
+    return { needsConfirmation: false };
+  }
   const { data, error } = await supabase.auth.signUp({
-    email: email || `${crypto.randomUUID()}@${PLACEHOLDER_EMAIL_DOMAIN}`,
+    email,
     password,
-    options: { data: { username, tutorial_seen: false } },
+    options: { data: { username, tutorial_seen: false }, emailRedirectTo: window.location.origin },
   });
   if (error) {
     // The taken-name trigger surfaces as a generic database error.
@@ -96,13 +117,16 @@ export async function logIn(login: string, password: string): Promise<void> {
 }
 
 /**
- * Add (or change) the account's email, through Supabase Auth the same way
- * sign up handles it: if the project confirms emails, a link goes to the new
- * address and it takes effect once clicked (returns pending = true);
- * otherwise it's saved right away.
+ * Add (or change) the account's email. Supabase Auth sends a confirmation
+ * link to the new address and the email only counts once it's clicked
+ * (returns pending = true). Needs "Confirm email" on and "Secure email
+ * change" off in the Supabase dashboard: with secure change on, Supabase
+ * would also want a confirmation from the old address, which for a
+ * username-only account is the placeholder nobody can open. If "Confirm
+ * email" is off, Supabase saves it right away (pending = false).
  */
 export async function setEmail(email: string): Promise<{ pending: boolean }> {
-  const { data, error } = await supabase.auth.updateUser({ email });
+  const { data, error } = await supabase.auth.updateUser({ email }, { emailRedirectTo: window.location.origin });
   if (error) {
     if (/already|registered|exists/i.test(error.message)) throw new Error("That email is already used by another account.");
     throw new Error(friendly(error.message));

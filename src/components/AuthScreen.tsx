@@ -66,11 +66,7 @@ export function AuthScreen(): ReactElement {
         // useAuth() picks up the new session and App leaves this screen.
       } else {
         const { needsConfirmation } = await signUp(trimmedName, password, trimmedEmail);
-        if (needsConfirmation && !trimmedEmail) {
-          // The project requires email confirmation, which a username-only
-          // account can't do (see authApi.ts).
-          setError("This server requires an email to sign up right now. Add one above and try again.");
-        } else if (needsConfirmation) {
+        if (needsConfirmation) {
           switchMode("login");
           setNotice(`Account created! Click the link we sent to ${trimmedEmail}, then log in.`);
         }
