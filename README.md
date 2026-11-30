@@ -217,10 +217,16 @@ rules are the same in both modes. A private room is a private Colyseus room whos
   you had asked). Only random matches go into `match_history` (My Record), each game separately;
   private rooms are friendly games and are not recorded. A mid-battle forfeit
   closes the room with no rematch.
-- **Messages.** Browser → server: `pick` (the turn), `rematch`. Server → browser: `state`
-  (`RandomMatchView` in `src/online/randomMatchView.ts`, with `turnMsLeft`,
-  `opponentReconnectMsLeft`, `game`, `rematchMsLeft`, `myRematch`, `opponentRematch`) and
+- **Messages.** Browser → server: `pick` (the turn), `clash` (`{ count }`, my mash count for an
+  ultimate clash), `rematch`. Server → browser: `state` (`RandomMatchView` in
+  `src/online/randomMatchView.ts`, with `turnMsLeft`, `opponentReconnectMsLeft`, `game`,
+  `rematchMsLeft`, `myRematch`, `opponentRematch`, `clashMsLeft`, `myClashSent`) and
   `rematchEnded` (`"timeout"` | `"opponentLeft"`).
+- **Ultimate clash.** When both picks fire the ultimate, the server holds the round instead of
+  resolving it: the turn timer stops and `clashMsLeft` is set (lead-in + mashing + grace, see
+  `CLASH_RULES`). Each browser shows the mash overlay and sends its count; the server clamps it
+  to `CLASH_RULES.maxCount` and resolves once both arrive, or when the window closes (a missing
+  count is 0).
 - **Running it locally.** `npm run dev:all` starts the server on `:2567`, but `.env.sandbox`
   points the browser at the Railway server; put `VITE_COLYSEUS_URL=ws://localhost:2567` in
   `.env.sandbox.local` to use the local one. The server needs `SUPABASE_URL` and the matching

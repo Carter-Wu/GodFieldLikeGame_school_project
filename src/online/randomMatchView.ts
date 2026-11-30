@@ -21,6 +21,10 @@ export interface RandomMatchView {
   opponentRematch: boolean; // the opponent pressed Rematch
   rewards: boolean; // this match pays Gold (random matches; not private rooms)
   reward: MatchReward | null; // my Gold for this battle, once the server has paid it
+  // Set while both players' ultimates are clashing (see CLASH_RULES): time
+  // left to send my mash count ("clash" message), and whether I already did.
+  clashMsLeft: number | null;
+  myClashSent: boolean;
 }
 
 // Sent as "rematchEnded" just before the room closes after a battle.
