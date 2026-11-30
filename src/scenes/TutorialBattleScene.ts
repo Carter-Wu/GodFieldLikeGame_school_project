@@ -473,7 +473,7 @@ export class TutorialBattleScene extends BattleScene {
     if (!round) return super.commitAction(action);
     this.clearPlanning();
     this.pendingTurn = { cards: action.cards, ultimate: action.ultimate, round: this.battle.round };
-    const before = this.currentHp();
+    const before = this.roundStart();
     resolveRound(this.battle, action, round.cpu(this));
     this.dealRound();
     void this.presentRound(before);

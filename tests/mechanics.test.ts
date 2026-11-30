@@ -195,6 +195,8 @@ describe("AP and multi-card turns", () => {
     expect(b.cpu.hp).toBe(hp); // the fighter is untouched
     expect(b.cpu.field).toHaveLength(0);
     expect(plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0]?.killed).toBe(true);
+    // The recap uses the uid to find which monster to hit on the shown field.
+    expect(plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0]?.uid).toBe(skeleton.uid);
   });
 
   it("makes the ultimate hit a guard first, and keeps its target over the wire", () => {
@@ -205,6 +207,21 @@ describe("AP and multi-card turns", () => {
     const guard = b.cpu.field[0]!;
     const action = planAction(b.player, [], true, { ultimateTarget: { kind: "monster", uid: guard.uid }, opponent: b.cpu })!;
     expect(fromClientAction(b.player, b.cpu, toClientAction(action))?.ultimateTarget).toEqual({ kind: "monster", uid: guard.uid });
+  });
+
+  it("records a monster summoned and destroyed in the same round, for the recap", () => {
+    // The guard comes down in setup, then soaks the ultimate aimed at its owner and falls.
+    const b = freshBattle("pyromancer", "guardian");
+    b.player.ultimateMeter = b.player.classDef.ultimate.cost;
+    const ult = planAction(b.player, [], true, { ultimateTarget: { kind: "fighter" }, opponent: b.cpu })!;
+    const hp = b.cpu.hp;
+    resolveRound(b, ult, play(b.cpu, "stone_sentinel"));
+    expect(b.cpu.field).toHaveLength(0);
+    expect(b.cpu.hp).toBe(hp);
+    const summon = plays(b.cpu)[0]!;
+    expect(summon.summonedMonsters?.map((m) => [m.name, m.hp])).toEqual([["Stone Sentinel", 12]]);
+    const hit = plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0];
+    expect(hit).toMatchObject({ target: "Stone Sentinel", uid: summon.summonedMonsters?.[0]?.uid, killed: true });
   });
 
   it("adds a card's ultimate charge to the meter", () => {
@@ -438,6 +455,7 @@ describe("monsters", () => {
     resolveRound(b, orders(b, [{ uid: b.player.field[0]!.uid, use: "attack", target: { kind: "monster", uid: imp.uid } }]), NOTHING);
     expect(b.cpu.hp).toBe(hp);
     expect(imp.hp).toBe(6 - 2);
+    expect(b.player.lastTurn?.monsterHits[0]?.targetUid).toBe(imp.uid);
   });
 
   it("use their ability for its AP cost", () => {

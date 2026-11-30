@@ -92,7 +92,7 @@ import {
   createLobbyButton,
 } from "./resultScreen.ts";
 import { runUltimateClash, type ClashSide } from "./ultimateClash.ts";
-import { playRoundRecap, setRecapSpeed, type RecapPanel, type RecapSide, type RoundRecapRun } from "./roundRecap.ts";
+import { playRoundRecap, setRecapSpeed, type MonsterRef, type RecapPanel, type RecapSide, type RoundRecapRun } from "./roundRecap.ts";
 
 // 1280x720 board layout: mirrored full-width bands at the top and above the
 // hand, monster fields flanking a central play zone, battle log in the right
@@ -459,6 +459,18 @@ export interface HpPair {
   cpu: number;
 }
 
+// Both monster fields, by side.
+export interface FieldPair {
+  player: Monster[];
+  cpu: Monster[];
+}
+
+// The board as a round starts: HP and both fields (copies), so the recap
+// can show it as it was and move it along hit by hit.
+export interface RoundStart extends HpPair {
+  fields: FieldPair;
+}
+
 // Seconds per turn: the same as online play (server/BattleRoom.ts TURN_SECONDS).
 export const TURN_SECONDS = 30;
 
@@ -475,6 +487,7 @@ export class BattleScene extends Phaser.Scene {
   recapPlaying = false;
   recapRun: RoundRecapRun | null = null; // active recap (speed/skip control) -- see roundRecap.ts
   shownHp: HpPair | null = null; // { player, cpu } while a recap is counting HP down
+  shownFields: FieldPair | null = null; // both fields as the recap shows them, while it plays
   panelViews: Record<string, RecapPanel> = {};
   recapSpeed = 1;
   resultLayer: Phaser.GameObjects.Container | null = null; // the end-of-game screen, once shown
@@ -668,7 +681,7 @@ export class BattleScene extends Phaser.Scene {
   commitAction(action: Action): void {
     this.clearPlanning();
     this.pendingTurn = { cards: action.cards, ultimate: action.ultimate, round: this.battle.round };
-    const before = this.currentHp();
+    const before = this.roundStart();
     const cpuAction = chooseCpuAction(this.battle);
     if (!isUltimateClash(action, cpuAction)) {
       resolveRound(this.battle, action, cpuAction);
@@ -854,6 +867,7 @@ export class BattleScene extends Phaser.Scene {
     this.clearPlanning();
     this.pendingTurn = null;
     this.shownHp = null; // { player, cpu } while a recap is counting HP down
+    this.shownFields = null;
     this.panelViews = {};
     this.recapSpeed = readRecapSpeed();
     this.resultLayer = null; // the end-of-game screen, once shown
@@ -1251,15 +1265,62 @@ export class BattleScene extends Phaser.Scene {
 
   // --- round recap -----------------------------------------------------------
 
-  currentHp(): HpPair {
-    return { player: this.battle.player.hp, cpu: this.battle.cpu.hp };
+  roundStart(): RoundStart {
+    const copy = (field: Monster[] | undefined): Monster[] => (field ?? []).map((m) => ({ ...m }));
+    return {
+      player: this.battle.player.hp,
+      cpu: this.battle.cpu.hp,
+      fields: { player: copy(this.battle.player.field), cpu: copy(this.battle.cpu.field) },
+    };
+  }
+
+  // A recapped hit's monster on the shown field: by uid, else by name.
+  shownMonsterIndex(key: "player" | "cpu", ref: MonsterRef): number {
+    const field = this.shownFields?.[key] ?? [];
+    const byUid = ref.uid == null ? -1 : field.findIndex((m) => m.uid === ref.uid);
+    return byUid !== -1 ? byUid : field.findIndex((m) => m.name === ref.name);
+  }
+
+  // Recap hooks for one side's shown field (see RecapSide).
+  liveFieldHooks(key: "player" | "cpu", fighter: Fighter): Pick<RecapSide, "monsterCenter" | "fieldHit" | "summon"> {
+    return {
+      monsterCenter: (ref) => {
+        const index = this.shownMonsterIndex(key, ref);
+        if (index === -1) return null;
+        const pos = this.monsterPos(key, index);
+        return { x: pos.x + MONSTER_W / 2, y: pos.y + MONSTER_H / 2 };
+      },
+      fieldHit: (hit) => {
+        const field = this.shownFields?.[key];
+        const index = this.shownMonsterIndex(key, hit);
+        if (!field || index === -1) return;
+        if (hit.killed) field.splice(index, 1);
+        else field[index]!.hp = Math.max(0, field[index]!.hp - hit.damage);
+        this.drawFields();
+      },
+      summon: (play) => {
+        const field = this.shownFields?.[key];
+        if (!field) return;
+        // The monsters as they entered the field -- recorded even when one is
+        // destroyed later this round, so a hit on it still has a target. An
+        // older server only sends names: look those up on the final field.
+        const arrivals =
+          play.summonedMonsters ??
+          (play.summoned ?? []).flatMap((name) => (fighter.field ?? []).filter((m) => m.name === name).slice(0, 1));
+        for (const monster of arrivals) {
+          if (field.length >= FIELD_SIZE || field.some((s) => s.uid === monster.uid)) continue;
+          field.push({ ...monster });
+        }
+        this.drawFields();
+      },
+    };
   }
 
   // Show the round that just resolved: draw the new state with the HP from
   // `before`, play the recap (which counts HP down as hits land), then draw
   // the final state. Without both sides' lastTurn (e.g. an online match on
   // a server that doesn't send it yet) it just redraws.
-  async presentRound(before: HpPair): Promise<void> {
+  async presentRound(before: RoundStart): Promise<void> {
     const b = this.battle;
     const playerTurn: TurnRecord | null = b.player.lastTurn;
     const cpuTurn: TurnRecord | null = b.cpu.lastTurn;
@@ -1270,7 +1331,8 @@ export class BattleScene extends Phaser.Scene {
     }
 
     this.recapPlaying = true;
-    this.shownHp = { ...before };
+    this.shownHp = { player: before.player, cpu: before.cpu };
+    this.shownFields = before.fields;
     this.render();
     this.slotsContainer.setVisible(false); // the recap draws each play itself
 
@@ -1288,6 +1350,7 @@ export class BattleScene extends Phaser.Scene {
       panel: () => this.panelViews[key] as RecapPanel,
       fieldCenter: () => ({ x: (key === "cpu" ? CPU_FIELD_X : PLAYER_FIELD_X) + FIELD_W / 2, y: FIELD_Y + FIELD_H / 2 }),
       slot: { x: slotX(key), y: SLOT_Y, w: SLOT_W, h: SLOT_H, faceW: CARD_W * RECAP_FACE, faceH: CARD_H * RECAP_FACE },
+      ...this.liveFieldHooks(key, fighter),
     });
 
     playRoundRecap(this, {
@@ -1299,9 +1362,11 @@ export class BattleScene extends Phaser.Scene {
         cpu: side("cpu", b.cpu, this.opponentLabel),
       },
       speed: this.recapSpeed,
+      field: this.fieldContainer,
     }).finally(() => {
       this.recapPlaying = false;
       this.shownHp = null;
+      this.shownFields = null;
       this.pendingTurn = null; // slots empty again until the next turn
       this.slotsContainer.setVisible(true);
       if (this.sys.isActive()) this.render();
@@ -3150,7 +3215,9 @@ export class BattleScene extends Phaser.Scene {
       { fighter: this.battle.player, x: PLAYER_FIELD_X, label: "Your field" },
     ];
     for (const { fighter, x, label } of sides) {
-      const field = fighter.field ?? [];
+      const key = fighter === this.battle.player ? "player" : "cpu";
+      // During a recap: the field as it was, moved along hit by hit.
+      const field = this.shownFields?.[key] ?? fighter.field ?? [];
       const backing = this.add.graphics();
       drawGlass(backing, x, FIELD_Y, FIELD_W, FIELD_H, 14);
       this.fieldContainer.add(backing);

@@ -363,7 +363,7 @@ export class RandomBattleScene extends BattleScene {
   private applyView(view: RandomMatchView): void {
     if (!this.scene.isActive()) return;
     const previous = this.battle;
-    const before = this.currentHp();
+    const before = this.roundStart();
     this.battle = toBattleView(view);
     if (!this.battle.myReady) this.pendingPick = null;
     if (this.battle.round > previous.round) {

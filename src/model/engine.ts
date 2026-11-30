@@ -214,6 +214,7 @@ export interface MonsterHit {
   attacker: string;
   ability: string | null; // the ability's name, null for a plain attack
   target: string; // a monster's name, "fighter", or "self" (an ability on its owner)
+  targetUid?: number | null; // the monster hit, when `target` is a monster
   effects: string | null; // what a non-damage ability did, for the recap
   damage: number;
   guarded: number;
@@ -226,6 +227,7 @@ export interface MonsterHit {
 // guard monster stepping in).
 export interface FieldHit {
   target: string;
+  uid?: number; // the monster hit (optional: older servers don't send it)
   damage: number;
   killed: boolean;
 }
@@ -259,6 +261,10 @@ export interface PlayRecord {
   healed: number;
   apGained: number;
   summoned: string[];
+  // Each summoned monster as it entered the field (a copy), so the recap can
+  // show it even when it's destroyed later in the same round. Optional:
+  // older servers don't send it.
+  summonedMonsters?: Monster[];
   fieldHits: FieldHit[];
   statusesApplied: StatusId[];
 }
@@ -677,12 +683,17 @@ function summonMonster(owner: Fighter, card: Omit<MonsterCard, "id" | "category"
   return monster;
 }
 
+function recordSummon(play: PlayRecord, monster: Monster): void {
+  play.summoned.push(monster.name);
+  (play.summonedMonsters ??= []).push({ ...monster });
+}
+
 function damageMonster(owner: Fighter, monster: Monster, amount: number): FieldHit {
   const damage = Math.max(0, amount);
   monster.hp = Math.max(0, monster.hp - damage);
   const killed = monster.hp <= 0;
   if (killed) owner.field = owner.field.filter((m) => m !== monster);
-  return { target: monster.name, damage, killed };
+  return { target: monster.name, uid: monster.uid, damage, killed };
 }
 
 // The monster that has to take a hit aimed at `owner`: a guard first.
@@ -810,7 +821,7 @@ function applyEffects(
         for (let i = 0; i < (effect.count ?? 1); i++) {
           const card = { ...(entry.props as Omit<MonsterCard, "id" | "category" | "name">), name: entry.name, cardId: entry.id };
           const monster = summonMonster(actor, card, round);
-          if (monster) play.summoned.push(monster.name);
+          if (monster) recordSummon(play, monster);
         }
         break;
       }
@@ -1175,7 +1186,10 @@ function resolveSetupPhase(battle: Battle, sides: [Side, Side]): void {
         addLog(battle, `${fighterName(actor)} plays ${card.name} (debuff).`);
         break;
       case CARD_CATEGORY.MONSTER:
-        if (summonMonster(actor, card, battle.round)) play.summoned.push(card.name);
+        {
+          const monster = summonMonster(actor, card, battle.round);
+          if (monster) recordSummon(play, monster);
+        }
         addLog(battle, `${fighterName(actor)} summons ${card.name}.`);
         break;
     }
@@ -1291,6 +1305,7 @@ function resolveMonsterPhase(battle: Battle, sides: [Side, Side]): void {
       attacker: monster.name,
       ability: ability?.name ?? null,
       target: "fighter",
+      targetUid: null,
       effects: null,
       damage: 0,
       guarded: 0,
@@ -1307,7 +1322,7 @@ function resolveMonsterPhase(battle: Battle, sides: [Side, Side]): void {
       const victim = landingMonster(opponent, order.target);
       if (victim) {
         const hit = damageMonster(opponent, victim, value);
-        Object.assign(record, { target: victim.name, damage: hit.damage, killed: hit.killed });
+        Object.assign(record, { target: victim.name, targetUid: victim.uid, damage: hit.damage, killed: hit.killed });
         addLog(battle, `${monster.name}${ability ? `'s ${ability.name}` : ""} hits ${victim.name} for ${hit.damage}${hit.killed ? " -- destroyed!" : "."}`);
       } else {
         const hit = strikeFighter(opponent, applyElement(opponent, value, element), record.damageType, false);

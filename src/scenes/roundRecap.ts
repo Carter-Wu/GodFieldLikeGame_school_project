@@ -53,6 +53,12 @@ export interface RecapSide {
   hp: number; // HP shown before this round (counted down as hits land)
   panel: () => RecapPanel;
   fieldCenter: () => { x: number; y: number }; // middle of this side's monster field
+  // Optional live field: the scene shows each field as it was when the round
+  // started and the recap moves it along -- a monster takes its damage (or
+  // falls) when the hit lands, a summon appears when it's played.
+  monsterCenter?: (hit: MonsterRef) => { x: number; y: number } | null;
+  fieldHit?: (hit: MonsterRef & { damage: number; killed: boolean }) => void;
+  summon?: (play: Pick<PlayRecord, "summoned" | "summonedMonsters">) => void;
   slot: RecapSlot; // where this side's cards appear
 }
 
@@ -66,12 +72,21 @@ export interface RecapSlot {
   faceH: number;
 }
 
+// Which monster a hit landed on: its uid when the server sent one, else its name.
+export interface MonsterRef {
+  uid?: number | null;
+  name: string;
+}
+
 export interface RoundRecap {
   round: number;
   stage: { y: number; h: number }; // screen band the recap covers
   centerX?: number; // center of the play zone (defaults to the board center)
   sides: { player: RecapSide; cpu: RecapSide };
   speed?: number; // playback speed, 1 = normal
+  // Drawn above the dimmed stage while the recap plays (the monster fields),
+  // so hits and summons can be seen landing on it.
+  field?: Phaser.GameObjects.Container;
 }
 
 export interface RoundRecapRun extends RecapRun {
@@ -86,7 +101,12 @@ export type RecapCapableScene = Phaser.Scene & { recapRun: RoundRecapRun | null 
 type Key = "player" | "cpu";
 
 export async function playRoundRecap(scene: RecapCapableScene, recap: RoundRecap): Promise<void> {
-  const layer = scene.add.container(0, 0);
+  // Depths while the recap plays: the dimmed stage, then the lifted field,
+  // then the recap's own effects on top.
+  const dim = scene.add.container(0, 0).setDepth(1);
+  const layer = scene.add.container(0, 0).setDepth(3);
+  const fieldDepth = recap.field?.depth ?? 0;
+  recap.field?.setDepth(2);
   const run: RoundRecapRun = { scene, recap, layer, skipping: false };
   scene.recapRun = run;
   applySpeed(scene, recap.speed ?? 1);
@@ -102,7 +122,8 @@ export async function playRoundRecap(scene: RecapCapableScene, recap: RoundRecap
       color: TEXT.muted,
     })
     .setOrigin(0.5, 1);
-  layer.add([overlay, hint]);
+  dim.add(overlay);
+  layer.add(hint);
   overlay.setAlpha(0);
   await tween(run, { targets: overlay, alpha: 1, duration: 150 });
 
@@ -122,8 +143,10 @@ export async function playRoundRecap(scene: RecapCapableScene, recap: RoundRecap
   await playMonsterHits(run);
   await playStatusTicks(run);
 
-  await tween(run, { targets: layer, alpha: 0, duration: 200 });
+  await tween(run, { targets: [layer, dim], alpha: 0, duration: 200 });
   layer.destroy(true);
+  dim.destroy(true);
+  if (recap.field?.active) recap.field.setDepth(fieldDepth);
   scene.recapRun = null;
   applySpeed(scene, 1);
 }
@@ -425,7 +448,7 @@ async function playEffect(
     // Aimed at a monster (or taken by a guard): it lands on the field.
     const fieldHits = action.fieldHits ?? [];
     if (fieldHits.length > 0) {
-      await monsterDamage(run, target.fieldCenter(), fieldHits);
+      await monsterDamage(run, target, fieldHits);
       const killed = fieldHits.filter((h) => h.killed).length;
       const text = `Hit ${fieldHits.map((h) => `${h.target} for ${fmt(h.damage)}`).join(", ")}${killed ? ` (${killed} destroyed)` : ""}`;
       return withExtras(run, side, action, { text, color: EFFECT_COLOR.hit });
@@ -439,7 +462,7 @@ async function playEffect(
       const fieldHits = action.fieldHits ?? [];
       if (fieldHits.length > 0) {
         await projectile(run, from, fieldRect(target), accentFor(action), 12);
-        await monsterDamage(run, target.fieldCenter(), fieldHits);
+        await monsterDamage(run, target, fieldHits);
         const killed = fieldHits.filter((h) => h.killed).length;
         return { text: `Hit ${fieldHits.map((h) => h.target).join(", ")}${killed ? ` (${killed} destroyed)` : ""}`, color: EFFECT_COLOR.hit };
       }
@@ -464,6 +487,7 @@ async function playEffect(
       const center = side.fieldCenter();
       burstParticles(run, center.x, center.y, { colors: [EFFECT_COLOR.monster, 0xffffff], count: 16, maxDist: 100 });
       await iconPop(run, CARD_ICON_KEY.monster, center.x, center.y, EFFECT_COLOR.monster);
+      if ((action.summoned ?? []).length > 0) side.summon?.(action);
       return { text: (action.summoned ?? []).length > 0 ? "Summoned!" : "The field is full", color: EFFECT_COLOR.monster };
     }
     default:
@@ -489,7 +513,10 @@ function withExtras(run: RoundRecapRun, side: RecapSide, action: PlayRecord, res
   }
   if ((action.apGained ?? 0) > 0) extras.push(`+${fmt(action.apGained)} AP`);
   const summoned = action.summoned ?? [];
-  if (summoned.length > 0) extras.push(`${summoned.join(", ")} rise${summoned.length === 1 ? "s" : ""}`);
+  if (summoned.length > 0) {
+    extras.push(`${summoned.join(", ")} rise${summoned.length === 1 ? "s" : ""}`);
+    side.summon?.(action);
+  }
   const statuses = action.statusesApplied ?? [];
   if (statuses.length > 0) extras.push(statuses.map((s) => STATUS_LABEL[s] ?? s).join(", "));
   if (extras.length === 0) return result;
@@ -498,14 +525,27 @@ function withExtras(run: RoundRecapRun, side: RecapSide, action: PlayRecord, res
 }
 
 // Small damage numbers over a monster field.
-async function monsterDamage(run: RoundRecapRun, at: { x: number; y: number }, hits: Array<{ damage: number; killed: boolean }>): Promise<void> {
+async function monsterDamage(
+  run: RoundRecapRun,
+  side: RecapSide,
+  hits: Array<{ uid?: number | null; target: string; damage: number; killed: boolean }>
+): Promise<void> {
   playSfx("hit");
+  const at = side.fieldCenter();
+  // Each number pops over the monster it hit (positions read before any of
+  // them falls), or spread across the field middle if the scene can't say.
+  const spots = hits.map((h, i) => {
+    const spot = side.monsterCenter?.({ uid: h.uid, name: h.target });
+    return spot ?? { x: at.x + (i - (hits.length - 1) / 2) * 60, y: at.y };
+  });
   hits.forEach((h, i) => {
-    const x = at.x + (i - (hits.length - 1) / 2) * 60;
-    burstParticles(run, x, at.y, { colors: [EFFECT_COLOR.hit], count: 8, maxDist: 50 });
-    floatText(run, { x: x - 30, y: at.y - 30, w: 60, h: 60 }, h.killed ? `-${fmt(h.damage)} KO` : `-${fmt(h.damage)}`, EFFECT_COLOR.hit, 26);
+    const { x, y } = spots[i]!;
+    burstParticles(run, x, y, { colors: [EFFECT_COLOR.hit], count: 8, maxDist: 50 });
+    floatText(run, { x: x - 30, y: y - 30, w: 60, h: 60 }, h.killed ? `-${fmt(h.damage)} KO` : `-${fmt(h.damage)}`, EFFECT_COLOR.hit, 26);
   });
   await wait(run, 350);
+  // The damage lands on the field now: HP bars drop, KO'd monsters leave.
+  for (const h of hits) side.fieldHit?.({ uid: h.uid, name: h.target, damage: h.damage, killed: h.killed });
 }
 
 // A number that pops over a rect and floats up.
@@ -556,7 +596,7 @@ async function playMonsterHits(run: RoundRecapRun): Promise<void> {
       hit(run, target, { damage: h.damage, guarded: h.guarded, resisted: h.resisted, damageType: h.damageType });
     } else {
       await projectile(run, from, fieldRect(target), EFFECT_COLOR.monster, 9, { duration: 300 });
-      await monsterDamage(run, target.fieldCenter(), [h]);
+      await monsterDamage(run, target, [{ uid: h.targetUid, target: h.target, damage: h.damage, killed: h.killed }]);
     }
     await wait(run, 250);
   }
