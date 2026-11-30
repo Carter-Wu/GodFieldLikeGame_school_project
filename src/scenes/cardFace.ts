@@ -60,13 +60,22 @@ export function cardFaceData(card: Card): CardFaceData {
 
 // Face data for one resolved play (from a fighter's lastTurn): the card, or
 // the gold ultimate card (`ultimateId` finds its artwork, if any).
-export function actionFace(action: PlayRecord, ultimateName: string, ultimateId: string | null = null): CardFaceData {
+// The ultimate's face shows the damage it landed -- on the fighter, or on
+// the monsters it hit (a guard soaks it, or it was aimed at one); one that
+// never fired (lost the clash, knocked out first) shows its usual damage.
+export function actionFace(
+  action: PlayRecord,
+  ultimateName: string,
+  ultimateId: string | null = null,
+  ultimateDamage = 0
+): CardFaceData {
   if (action.kind === "ultimate") {
+    const landed = (action.damage ?? 0) + (action.fieldHits ?? []).reduce((sum, hit) => sum + hit.damage, 0);
     return {
       category: "ultimate",
       cardId: ultimateId,
       name: ultimateName,
-      description: `${action.damage ?? 0} damage`,
+      description: `${action.cancelled ? ultimateDamage : landed} damage`,
       priority: action.priority ?? ULTIMATE_PRIORITY,
     };
   }

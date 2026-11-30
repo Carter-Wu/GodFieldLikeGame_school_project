@@ -1,5 +1,5 @@
 // Battle screen: renders src/model/engine.ts's battle state and turns clicks
-// into playRound() calls. Every render() call wipes and rebuilds the dynamic
+// into resolveRound() calls (the CPU picks via chooseCpuAction). Every render() call wipes and rebuilds the dynamic
 // containers (fighter panels, hand, log) rather than diffing them -- this is
 // a low-frequency turn-based UI, so that's simpler.
 //
@@ -23,7 +23,10 @@ import {
   ultimateNeedsTarget,
   describeAbility,
   passAction,
-  playRound,
+  chooseCpuAction,
+  cpuClashCount,
+  isUltimateClash,
+  resolveRound,
   describeEffect,
   isBattleOver,
   fighterName,
@@ -88,6 +91,7 @@ import {
   addSummaryText,
   createLobbyButton,
 } from "./resultScreen.ts";
+import { runUltimateClash, type ClashSide } from "./ultimateClash.ts";
 import { playRoundRecap, setRecapSpeed, type RecapPanel, type RecapSide, type RoundRecapRun } from "./roundRecap.ts";
 
 // 1280x720 board layout: mirrored full-width bands at the top and above the
@@ -518,6 +522,7 @@ export class BattleScene extends Phaser.Scene {
   previewedCardId: number | null = null; // hand card shown big in the middle, waiting for a confirm click
   previewLayer!: Phaser.GameObjects.Container; // the center preview, above everything else
   pendingTurn: PendingTurn | null = null; // committed turn being resolved/replayed
+  clashPlaying = false; // the ultimate-clash mash overlay is up
   logScrollIndex = 0; // pixel offset into the measured log content
   logMaxScrollIndex = 0; // max pixel offset (content height - box height)
   logTotalHeight = 0; // measured content height, set by renderLog
@@ -655,7 +660,7 @@ export class BattleScene extends Phaser.Scene {
 
   // Whether the hand/ultimate should take clicks right now.
   canAct(): boolean {
-    return !isBattleOver(this.battle) && !this.recapPlaying;
+    return !isBattleOver(this.battle) && !this.recapPlaying && !this.clashPlaying;
   }
 
   // Send this turn. vs-CPU resolves it right away; RandomBattleScene
@@ -664,8 +669,39 @@ export class BattleScene extends Phaser.Scene {
     this.clearPlanning();
     this.pendingTurn = { cards: action.cards, ultimate: action.ultimate, round: this.battle.round };
     const before = this.currentHp();
-    playRound(this.battle, action);
-    this.presentRound(before);
+    const cpuAction = chooseCpuAction(this.battle);
+    if (!isUltimateClash(action, cpuAction)) {
+      resolveRound(this.battle, action, cpuAction);
+      this.presentRound(before);
+      return;
+    }
+    // Both ultimates: mash first, then resolve with both counts.
+    void this.playClash().then((playerCount) => {
+      if (!this.sys.isActive()) return;
+      resolveRound(this.battle, action, cpuAction, { playerCount, cpuCount: cpuClashCount() });
+      this.presentRound(before);
+    });
+  }
+
+  // Show the ultimate-clash mash overlay; resolves with the press count.
+  // Turn input is locked (canAct) while it's up.
+  async playClash(durationMs?: number, leadInMs?: number): Promise<number> {
+    this.clashPlaying = true;
+    this.render();
+    try {
+      return await runUltimateClash(this, { mine: this.clashSide("player"), theirs: this.clashSide("cpu"), durationMs, leadInMs });
+    } finally {
+      this.clashPlaying = false;
+    }
+  }
+
+  clashSide(key: "player" | "cpu"): ClashSide {
+    const fighter = this.battle[key];
+    return {
+      who: key === "player" ? "You" : this.opponentLabel,
+      classId: fighter.classDef.id,
+      ultimateName: ultimateName(fighter.classDef),
+    };
   }
 
   // Forget the turn being planned (the cards are all still in hand).
@@ -814,6 +850,7 @@ export class BattleScene extends Phaser.Scene {
     this.onGameOver = data.onGameOver ?? null;
     this.gameReported = false;
     this.recapPlaying = false;
+    this.clashPlaying = false;
     this.clearPlanning();
     this.pendingTurn = null;
     this.shownHp = null; // { player, cpu } while a recap is counting HP down
@@ -1246,6 +1283,7 @@ export class BattleScene extends Phaser.Scene {
       className: shortName(fighter.classDef.name),
       ultimateName: ultimateName(fighter.classDef),
       ultimateId: fighter.classDef.ultimate.id,
+      ultimateDamage: fighter.classDef.ultimate.damage ?? 0,
       hp: before[key],
       panel: () => this.panelViews[key] as RecapPanel,
       fieldCenter: () => ({ x: (key === "cpu" ? CPU_FIELD_X : PLAYER_FIELD_X) + FIELD_W / 2, y: FIELD_Y + FIELD_H / 2 }),

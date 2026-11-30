@@ -7,7 +7,16 @@
 // Both get the same turn timer and 30s reconnection. The game rules are the
 // same src/model/* files the browser uses.
 import { Room, matchMaker, type Client, type Delayed } from "@colyseus/core";
-import { createBattle, fromClientAction, passAction, resolveRound, isBattleOver } from "../src/model/engine.ts";
+import {
+  CLASH_RULES,
+  clampClashCount,
+  createBattle,
+  fromClientAction,
+  isUltimateClash,
+  passAction,
+  resolveRound,
+  isBattleOver,
+} from "../src/model/engine.ts";
 import type { Action, Battle, ClientAction, Fighter } from "../src/model/engine.ts";
 import { findClassById } from "../src/model/catalog.ts";
 import { buildDeckFromList, validateDeckList, type DeckListEntry } from "../src/model/decks.ts";
@@ -34,6 +43,14 @@ interface Seat {
   rematch: boolean; // pressed Rematch on the result screen
   reconnectBy: number | null; // while dropped: when the seat is given up (ms)
   reward: MatchReward | null; // Gold paid for the last random-match battle
+  clashCount: number | null; // mash count sent for the pending ultimate clash
+}
+
+// Both players fired their ultimate: the round waits for both mash counts.
+interface PendingClash {
+  endsAt: number;
+  timer: Delayed;
+  note: string | undefined; // the resolve note to keep for when it resolves
 }
 
 // No ambiguous characters (0/O, 1/I) so a code read out loud still works.
@@ -65,6 +82,7 @@ export class BattleRoom extends Room {
   private rematchEndsAt: number | null = null;
   private rematchTimer: Delayed | null = null;
   private forfeitBy: Seat | null = null; // who left mid-battle, if anyone
+  private clash: PendingClash | null = null;
 
   // Runs before onJoin: check the Supabase login and the chosen deck.
   async onAuth(_client: Client, options: JoinOptions) {
@@ -102,7 +120,7 @@ export class BattleRoom extends Room {
     _options: JoinOptions,
     auth: { userId: string; username: string; classDef: ClassDef; deckList: DeckListEntry[] | null }
   ) {
-    this.seats.push({ client, ...auth, pick: null, rematch: false, reconnectBy: null, reward: null });
+    this.seats.push({ client, ...auth, pick: null, rematch: false, reconnectBy: null, reward: null, clashCount: null });
     if (this.seats.length < 2) {
       client.send("waiting");
       return;
@@ -130,7 +148,9 @@ export class BattleRoom extends Room {
       seat.pick = null;
       seat.rematch = false;
       seat.reward = null;
+      seat.clashCount = null;
     }
+    this.stopClash();
     this.stopRematchTimer();
     this.startTurnTimer();
     this.sendViews();
@@ -157,6 +177,15 @@ export class BattleRoom extends Room {
       seat.pick = picked;
       this.resolveIfReady();
     });
+    // Ultimate clash: each player's mash count. Once both are in (or the
+    // window closes), the round resolves.
+    this.onMessage("clash", (client, message: { count?: unknown }) => {
+      const seat = this.seatOf(client);
+      if (!this.clash || !seat || seat.clashCount !== null) return;
+      seat.clashCount = clampClashCount(message?.count);
+      if (this.seats.every((s) => s.clashCount !== null)) this.finishClash();
+      else this.sendViews();
+    });
     // Rematch: once both press it before the window closes, a new battle starts.
     this.onMessage("rematch", (client) => {
       const seat = this.seatOf(client);
@@ -171,9 +200,17 @@ export class BattleRoom extends Room {
   // "opponent has chosen".
   private resolveIfReady(note?: string) {
     const [p1, p2] = this.seats as [Seat, Seat];
-    if (!this.battle || !p1.pick || !p2.pick) return this.sendViews();
+    if (!this.battle || !p1.pick || !p2.pick || this.clash) return this.sendViews();
 
-    resolveRound(this.battle, p1.pick, p2.pick);
+    // Both fired their ultimate: hold the round for the mash QTE first.
+    if (isUltimateClash(p1.pick, p2.pick)) return this.startClash(note);
+    this.finishRound(null, note);
+  }
+
+  private finishRound(counts: { playerCount: number; cpuCount: number } | null, note?: string) {
+    const [p1, p2] = this.seats as [Seat, Seat];
+    if (!this.battle || !p1.pick || !p2.pick) return;
+    resolveRound(this.battle, p1.pick, p2.pick, counts);
     if (note) this.battle.log.unshift(note);
     p1.pick = p2.pick = null;
     if (isBattleOver(this.battle)) {
@@ -197,6 +234,35 @@ export class BattleRoom extends Room {
       for (const seat of this.seats) seat.pick ??= passAction();
       this.resolveIfReady("Time's up! Players who hadn't ended their turn passed.");
     }, TURN_SECONDS * 1000 + TURN_GRACE_MS);
+  }
+
+  // Lead-in + mashing + grace for the count to arrive; a count that hasn't
+  // arrived by then (dropped, closed tab) counts as 0.
+  private startClash(note?: string) {
+    this.stopTurnTimer();
+    for (const seat of this.seats) seat.clashCount = null;
+    const ms = CLASH_RULES.leadInMs + CLASH_RULES.durationMs + CLASH_RULES.graceMs;
+    this.clash = {
+      endsAt: Date.now() + ms,
+      timer: this.clock.setTimeout(() => this.finishClash(), ms),
+      note,
+    };
+    this.sendViews();
+  }
+
+  private finishClash() {
+    const clash = this.clash;
+    if (!clash) return;
+    this.stopClash();
+    const [p1, p2] = this.seats as [Seat, Seat];
+    const counts = { playerCount: p1.clashCount ?? 0, cpuCount: p2.clashCount ?? 0 };
+    for (const seat of this.seats) seat.clashCount = null;
+    this.finishRound(counts, clash.note);
+  }
+
+  private stopClash() {
+    this.clash?.timer.clear();
+    this.clash = null;
   }
 
   private stopTurnTimer() {
@@ -266,6 +332,7 @@ export class BattleRoom extends Room {
       return;
     }
     this.stopTurnTimer();
+    this.stopClash();
     const other = this.otherSeat(seat);
     if (other) {
       this.battle.winner = this.fighterOf(other);
@@ -369,6 +436,8 @@ export class BattleRoom extends Room {
         result: battle.draw ? "draw" : battle.winner === me ? "win" : battle.winner ? "lose" : null,
         rewards: !this.isPrivate,
         reward: seat.reward,
+        clashMsLeft: this.clash ? Math.max(0, this.clash.endsAt - now) : null,
+        myClashSent: seat.clashCount !== null,
       } satisfies RandomMatchView);
     }
   }

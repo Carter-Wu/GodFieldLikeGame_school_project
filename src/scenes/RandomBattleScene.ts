@@ -6,7 +6,7 @@ import { BattleScene, type BattleSceneData, type ResultAction } from "./BattleSc
 import { COLORS, FONT_DISPLAY, FONT_NUM, FONT_UI, GOLD, GOLD_CSS, type Button } from "./theme.ts";
 import { RESULT_TEXT } from "./resultScreen.ts";
 import { REWARDS, formatGold, type MatchReward } from "../model/shop.ts";
-import { isBattleOver, type Action, type Fighter } from "../model/engine.ts";
+import { CLASH_RULES, isBattleOver, type Action, type Fighter } from "../model/engine.ts";
 import { deserializeFighter } from "../model/serialize.ts";
 import type { BattleView } from "../online/matchApi.ts";
 import type { RandomMatch, RandomMatchView } from "../online/randomMatch.ts";
@@ -51,6 +51,7 @@ export class RandomBattleScene extends BattleScene {
   // The Gold block on the result screen, filled in once the server has paid.
   rewardBox: { amount: Phaser.GameObjects.Text; detail: Phaser.GameObjects.Text; balance: Phaser.GameObjects.Text; today: Phaser.GameObjects.Text } | null = null;
   rewardShown = false;
+  clashSentRound: number | null = null; // the round we've already mashed for
 
   constructor() {
     super("RandomBattleScene");
@@ -328,6 +329,9 @@ export class RandomBattleScene extends BattleScene {
     const opponentLeft = this.secondsLeft(this.match.opponentDeadline);
     if (opponentLeft !== null) return `Round ${b.round} — Your opponent disconnected. They have ${opponentLeft}s to come back.`;
     if (this.errorMessage) return `Round ${b.round} — ${this.errorMessage}`;
+    if (this.match.latest?.clashMsLeft != null) {
+      return `Round ${b.round} — Ultimate clash! ${this.clashPlaying ? "Mash SPACE!" : "Waiting for your opponent's mashing…"}`;
+    }
     const turnLeft = this.secondsLeft(this.match.turnDeadline);
     const clock = turnLeft === null ? "" : ` (${turnLeft}s)`;
     if (this.pendingPick || b.myReady) {
@@ -338,6 +342,22 @@ export class RandomBattleScene extends BattleScene {
     return `Round ${b.round} — ${turnLeft === null ? "" : `${turnLeft}s · `}${this.plannedAp()}/${b.player.maxAp} AP left. Play cards, then End turn. ${
       b.opponentReady ? "Your opponent has already chosen." : "Your opponent is choosing at the same time."
     }`;
+  }
+
+  // Both players fired their ultimate: mash in the time the server gives
+  // (shorter if we joined the clash late, e.g. after reconnecting), then
+  // send the count.
+  private startClash(round: number): void {
+    if (this.clashPlaying || this.clashSentRound === round || this.match.clashDeadline === null) return;
+    this.clashSentRound = round;
+    const total = this.match.clashDeadline - Date.now() - CLASH_RULES.graceMs;
+    const leadIn = Math.max(0, Math.min(CLASH_RULES.leadInMs, total - CLASH_RULES.durationMs));
+    const duration = Math.min(CLASH_RULES.durationMs, total - leadIn);
+    if (duration < 500) return this.match.sendClash(0); // too late to mash
+    void this.playClash(duration, leadIn).then((count) => {
+      this.match.sendClash(count);
+      if (this.sys.isActive()) this.render();
+    });
   }
 
   private applyView(view: RandomMatchView): void {
@@ -358,6 +378,7 @@ export class RandomBattleScene extends BattleScene {
       (this.battle.round > previous.round || (isBattleOver(this.battle) && !isBattleOver(previous)));
     if (justResolved) this.presentRound(before);
     else this.render();
+    if (view.clashMsLeft !== null && !view.myClashSent) this.startClash(view.round);
     this.showReward(); // the Gold can arrive after the result screen is up
   }
 }

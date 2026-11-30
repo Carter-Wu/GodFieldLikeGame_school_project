@@ -105,6 +105,11 @@ From the team's "Card Design" doc; see `src/model/engine.ts` for the exact rules
   strikes keep their pick order. A fighter knocked out mid-queue gets none of their remaining
   strikes, and a landed "interrupts" card cancels the opponent's next attack card — the doc's
   "some players' turns can be blocked".
+- **Ultimate clash (QTE)**: when both sides fire their ultimate in the same round, both players
+  mash SPACE (or click the `>> MASH! <<` button) for 3 seconds after a short countdown, before the
+  round resolves. The higher press count wins; a tie goes to the round's dice. Only the winner's
+  ultimate fires — the loser's is "overpowered" and its meter is still spent. The CPU mashes a
+  random 14–26. Rules in `CLASH_RULES` (`engine.ts`), overlay in `src/scenes/ultimateClash.ts`.
 - **Elements and statuses**: fire / water / electric affinity; Burn, Poison (stacks), Wet
   (electric +50%, fire −50% and dries), Acid (−DEF/ER), Slow, Blind (half damage). Water puts
   out Burn; Burn can't catch on a Wet target.
@@ -135,7 +140,6 @@ From the team's "Card Design" doc; see `src/model/engine.ts` for the exact rules
 
 Not done yet from that doc:
 
-- QTE / clash when both players fire their ultimate in the same round.
 - Best Friend class (one special monster + evolution card), and the other Summoner / Mage /
   Black Mage sub-classes (Warlock, Vampire, Entomologist, Zoologist, Botanist, Mycologist,
   Plague Doctor).

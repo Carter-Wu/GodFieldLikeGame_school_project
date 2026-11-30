@@ -49,6 +49,7 @@ export interface RecapSide {
   className: string;
   ultimateName: string;
   ultimateId: string; // keys the ultimate card's artwork, if it has any
+  ultimateDamage: number; // its usual damage, shown on the card when it never fired
   hp: number; // HP shown before this round (counted down as hits land)
   panel: () => RecapPanel;
   fieldCenter: () => { x: number; y: number }; // middle of this side's monster field
@@ -106,6 +107,7 @@ export async function playRoundRecap(scene: RecapCapableScene, recap: RoundRecap
   await tween(run, { targets: overlay, alpha: 1, duration: 150 });
 
   await roundBanner(run);
+  if (recap.sides.player.turn.clash && recap.sides.cpu.turn.clash) await clashBanner(run);
 
   // Same order the engine resolved things in.
   const keys: Key[] = ["player", "cpu"];
@@ -170,6 +172,44 @@ async function roundBanner(run: RoundRecapRun): Promise<void> {
   await wait(run, 350);
   await tween(run, { targets: text, alpha: 0, y: cy - 20, duration: 180 });
   text.destroy();
+}
+
+// Both sides fired their ultimate: show the mash counts side by side and
+// light up the winner (a tie went to the dice, shown next).
+async function clashBanner(run: RoundRecapRun): Promise<void> {
+  const { scene, recap, layer } = run;
+  const { player, cpu } = recap.sides;
+  const mine = player.turn.clash!;
+  const cx = recap.centerX ?? GAME_WIDTH / 2;
+  const cy = recap.stage.y + recap.stage.h / 2;
+  const style = (size: number, color: string): Phaser.Types.GameObjects.Text.TextStyle => ({
+    fontFamily: FONT_FAMILY,
+    fontSize: `${size}px`,
+    fontStyle: "800",
+    color,
+    stroke: "#000000",
+    strokeThickness: 6,
+  });
+  const win = "#ffe9a8";
+  const lose = TEXT.muted;
+  const banner = scene.add.container(cx, cy).setAlpha(0);
+  banner.add([
+    scene.add.text(0, -62, "Ultimate clash!", style(26, TEXT.white)).setOrigin(0.5),
+    scene.add.text(-110, 0, String(mine.mine), style(54, mine.won ? win : lose)).setOrigin(0.5),
+    scene.add.text(0, 0, "vs", style(22, TEXT.muted)).setOrigin(0.5),
+    scene.add.text(110, 0, String(mine.theirs), style(54, mine.won ? lose : win)).setOrigin(0.5),
+    scene.add.text(-110, 44, player.who, style(15, TEXT.body)).setOrigin(0.5),
+    scene.add.text(110, 44, cpu.who, style(15, TEXT.body)).setOrigin(0.5),
+    scene.add
+      .text(0, 92, `${mine.won ? player.ultimateName : cpu.ultimateName} wins the clash`, style(20, win))
+      .setOrigin(0.5),
+  ]);
+  layer.add(banner);
+  playSfx("cutin");
+  await tween(run, { targets: banner, alpha: 1, duration: 200 });
+  await wait(run, 1100);
+  await tween(run, { targets: banner, alpha: 0, duration: 180 });
+  banner.destroy(true);
 }
 
 // The dice that settled a tie between the two sides (setup or priority):
@@ -334,7 +374,7 @@ async function playStep(run: RoundRecapRun, key: Key, play: PlayRecord): Promise
   const { caption, resultText } = captionFor(run, side, play.kind === "ultimate" ? side.ultimateName : (play.name ?? ""));
 
   // The card appears on its slot, rises for its moment, then fades.
-  const face = drawCardFace(scene, actionFace(play, side.ultimateName, side.ultimateId), slot.faceW, slot.faceH).container;
+  const face = drawCardFace(scene, actionFace(play, side.ultimateName, side.ultimateId, side.ultimateDamage), slot.faceW, slot.faceH).container;
   face.setPosition(slot.x + (slot.w - slot.faceW) / 2, slot.y + (slot.h - slot.faceH) / 2).setAlpha(0);
   layer.add(face);
   await tween(run, { targets: face, alpha: 1, duration: 120 });
@@ -371,7 +411,13 @@ async function playEffect(
 ): Promise<EffectResult | null> {
   if (action.cancelled) {
     playSfx("block");
-    return { text: action.cancelled === "interrupted" ? "Interrupted!" : "Too late -- knocked out", color: 0xa9abb0 };
+    const text =
+      action.cancelled === "interrupted"
+        ? "Interrupted!"
+        : action.cancelled === "clash_lost"
+          ? "Overpowered -- lost the clash"
+          : "Too late -- knocked out";
+    return { text, color: 0xa9abb0 };
   }
 
   if (action.kind === "ultimate") {
@@ -381,7 +427,7 @@ async function playEffect(
     if (fieldHits.length > 0) {
       await monsterDamage(run, target.fieldCenter(), fieldHits);
       const killed = fieldHits.filter((h) => h.killed).length;
-      const text = `Hit ${fieldHits.map((h) => h.target).join(", ")}${killed ? ` (${killed} destroyed)` : ""}`;
+      const text = `Hit ${fieldHits.map((h) => `${h.target} for ${fmt(h.damage)}`).join(", ")}${killed ? ` (${killed} destroyed)` : ""}`;
       return withExtras(run, side, action, { text, color: EFFECT_COLOR.hit });
     }
     const result = hit(run, target, action, { quiet: true });

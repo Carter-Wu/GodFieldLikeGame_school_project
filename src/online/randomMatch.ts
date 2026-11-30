@@ -40,6 +40,7 @@ export class RandomMatch {
   turnDeadline: number | null = null;
   opponentDeadline: number | null = null;
   rematchDeadline: number | null = null; // while the post-battle rematch window is open
+  clashDeadline: number | null = null; // while an ultimate clash is waiting for my count
   rematchEnded: RematchEndReason | null = null; // why the room closed without a rematch
   private viewListeners = new Set<(view: RandomMatchView) => void>();
   private errorListeners = new Set<(message: string) => void>();
@@ -58,6 +59,7 @@ export class RandomMatch {
       this.turnDeadline = view.turnMsLeft === null ? null : now + view.turnMsLeft;
       this.opponentDeadline = view.opponentReconnectMsLeft === null ? null : now + view.opponentReconnectMsLeft;
       this.rematchDeadline = view.rematchMsLeft === null ? null : now + view.rematchMsLeft;
+      this.clashDeadline = view.clashMsLeft === null ? null : now + view.clashMsLeft;
       // A rematch started: the battle screen starts over instead of updating.
       if (newGame) for (const l of this.newGameListeners) l();
       else for (const l of this.viewListeners) l(view);
@@ -128,6 +130,11 @@ export class RandomMatch {
   // This turn's plays; only card ids go over the wire, the server re-checks them.
   pick(action: Action): void {
     this.room.send("pick", toClientAction(action));
+  }
+
+  // My press count for this round's ultimate clash; the server clamps it.
+  sendClash(count: number): void {
+    if (!this.closed) this.room.send("clash", { count });
   }
 
   leave(): void {

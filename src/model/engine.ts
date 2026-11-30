@@ -40,8 +40,9 @@
 // Other simplifications vs. docs/DESIGN.md (kept deliberately, not silently
 // dropped):
 // - No fog of war / troop placement yet.
-// - No QTE / clash when both players fire their ultimate in the same round;
-//   they just resolve by priority like attacks.
+// - Ultimate clash: when both players fire their ultimate in the same round,
+//   a button-mash QTE (run by the scene / online server, see CLASH_RULES)
+//   decides which one fires; the loser's is cancelled, meter still spent.
 // - A defend card fully replaces any earlier active defend of the same damage
 //   type rather than adding to it, even when `stacking` is STACKABLE -- true
 //   stacking amounts aren't modeled yet either (STACKABLE currently only
@@ -98,6 +99,48 @@ export function setRandomSource(source: (() => number) | null): void {
   random = source ?? Math.random;
 }
 const rollDie = (): number => 1 + Math.floor(random() * 6);
+
+// --- ultimate clash (QTE) ---------------------------------------------------
+// When both sides fire their ultimate in the same round, both players mash
+// for CLASH_RULES.durationMs before the round resolves; the higher press
+// count wins (a tie goes to the round's dice). Only the winner's ultimate
+// fires -- the loser's is "overpowered", its meter still spent. The mashing
+// itself happens outside the engine (the scene, or the online server); the
+// counts are handed to resolveRound.
+export const CLASH_RULES = {
+  durationMs: 3000, // how long both sides mash
+  leadInMs: 1200, // "get ready" countdown shown before mashing starts
+  graceMs: 1500, // online: extra time the server waits for a count to arrive
+  maxCount: 60, // the server clamps a reported count to this (~20 presses a second)
+  cpuMin: 14, // the CPU's simulated press count, uniformly in [cpuMin, cpuMax]
+  cpuMax: 26,
+} as const;
+
+// Both sides' press counts, `player` / `cpu` slots (player 1 / player 2 online).
+export interface ClashResult {
+  playerCount: number;
+  cpuCount: number;
+}
+
+// The clash as one side saw it, kept on its TurnRecord for the recap.
+export interface ClashRecord {
+  mine: number;
+  theirs: number;
+  won: boolean;
+}
+
+export function isUltimateClash(a: Action, b: Action): boolean {
+  return a.ultimate && b.ultimate;
+}
+
+export function cpuClashCount(): number {
+  return CLASH_RULES.cpuMin + Math.floor(random() * (CLASH_RULES.cpuMax - CLASH_RULES.cpuMin + 1));
+}
+
+export function clampClashCount(count: unknown): number {
+  const n = Math.floor(Number(count));
+  return Number.isFinite(n) ? Math.min(CLASH_RULES.maxCount, Math.max(0, n)) : 0;
+}
 
 export const STATUS_LABEL: Record<StatusId, string> = {
   [STATUS.BURNING]: "Burn",
@@ -212,7 +255,7 @@ export interface PlayRecord {
   // Position among both sides' plays in its phase (1 = first): setup cards
   // among the setup cards, attacks and ultimates among the strikes.
   order: number | null;
-  cancelled: "interrupted" | "knocked_out" | null;
+  cancelled: "interrupted" | "knocked_out" | "clash_lost" | null;
   healed: number;
   apGained: number;
   summoned: string[];
@@ -229,6 +272,7 @@ export interface TurnRecord {
   dice: number | null; // this side's die, if it was needed for a setup-category or priority tie
   monsterHits: MonsterHit[]; // made by this fighter's monsters
   statusTicks: StatusTick[]; // end-of-round status damage this fighter took
+  clash?: ClashRecord | null; // set when both sides fired their ultimate this round
 }
 
 export interface Fighter {
@@ -954,7 +998,7 @@ export function isBattleOver(battle: Battle): boolean {
 // only battle.cpu's own state -- never the player's pending turn -- so this
 // is a fair simultaneous decision, not a reaction to what the player is
 // about to do.
-function chooseCpuAction(battle: Battle): Action {
+export function chooseCpuAction(battle: Battle): Action {
   return chooseAiAction(battle.cpu, battle.player);
 }
 
@@ -1033,6 +1077,7 @@ interface Side {
   cardPlays: Array<{ card: Card; play: PlayRecord }>;
   ultimatePlay: PlayRecord | null;
   interruptsPending: number; // the opponent landed this many "interrupts" cards
+  clashLost: boolean; // lost the ultimate clash: its ultimate is cancelled (meter still spent)
 }
 
 // One die per side per round, rolled the first time a tie between the two
@@ -1183,6 +1228,13 @@ function resolveDamagePhase(battle: Battle, sides: [Side, Side]): void {
       addLog(battle, `${fighterName(actor)}'s ${card.name} is interrupted!`);
       return;
     }
+    if (!card && side.clashLost) {
+      actor.ultimateMeter = Math.max(0, actor.ultimateMeter - actor.classDef.ultimate.cost);
+      play.cancelled = "clash_lost";
+      play.damage = 0;
+      addLog(battle, `${fighterName(actor)}'s ultimate is overpowered!`);
+      return;
+    }
     if (!card) {
       const hit = useUltimate(actor, opponent, play, battle.round, side.action.ultimateTarget ?? null);
       play.damage = hit.damage;
@@ -1306,18 +1358,40 @@ function makeSide(actor: Fighter, opponent: Fighter, action: Action, round: numb
     actor,
     opponent,
     action,
-    turn: { round, plays: [], dice: null, monsterHits: [], statusTicks: [] },
+    turn: { round, plays: [], dice: null, monsterHits: [], statusTicks: [], clash: null },
     cardPlays: action.cards.map((card) => ({ card, play: newPlay(card) })),
     ultimatePlay: action.ultimate ? newPlay(null) : null,
     interruptsPending: 0,
+    clashLost: false,
   };
+}
+
+// Both sides fired their ultimate: settle the clash from the press counts
+// (missing = 0 each, so the dice decide). The loser's ultimate is cancelled
+// when its strike comes up in the damage phase.
+function resolveClash(battle: Battle, sides: [Side, Side], clash: ClashResult | null): void {
+  const [a, b] = sides;
+  const countA = clampClashCount(clash?.playerCount ?? 0);
+  const countB = clampClashCount(clash?.cpuCount ?? 0);
+  let aWins = countA > countB;
+  if (countA === countB) {
+    const dice = sideDice(battle, sides);
+    aWins = (dice.get(a) ?? 0) > (dice.get(b) ?? 0);
+  }
+  a.turn.clash = { mine: countA, theirs: countB, won: aWins };
+  b.turn.clash = { mine: countB, theirs: countA, won: !aWins };
+  (aWins ? b : a).clashLost = true;
+  const winner = aWins ? a : b;
+  addLog(battle, `Ultimate clash! ${fighterName(a.actor)} ${countA} vs ${fighterName(b.actor)} ${countB} -- ${fighterName(winner.actor)} wins the clash.`);
 }
 
 // Resolve one round from both sides' already-committed turns. playRound uses
 // this with the CPU's pick; online PvP calls it directly with both players'
 // picks once the server has collected them. Turns are assumed to have
 // passed checkPlan (planAction).
-export function resolveRound(battle: Battle, playerAction: Action, cpuAction: Action): void {
+// When both turns fire the ultimate, `clash` carries both sides' press counts
+// (see CLASH_RULES); left out, the clash goes to the dice.
+export function resolveRound(battle: Battle, playerAction: Action, cpuAction: Action, clash: ClashResult | null = null): void {
   if (isBattleOver(battle)) return;
 
   // Durations tick down at the start of the round, before either side's
@@ -1333,6 +1407,7 @@ export function resolveRound(battle: Battle, playerAction: Action, cpuAction: Ac
   ];
 
   addLog(battle, `-- Round ${battle.round} --`);
+  if (isUltimateClash(playerAction, cpuAction)) resolveClash(battle, sides, clash);
   resolveSetupPhase(battle, sides);
   resolveDamagePhase(battle, sides);
   checkOutcome(battle);
