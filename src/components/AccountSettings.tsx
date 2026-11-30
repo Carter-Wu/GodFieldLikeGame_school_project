@@ -361,7 +361,8 @@ function EmailPanel({ account }: { account: Account }): ReactElement {
           {busy ? "Saving…" : account.email ? "Update" : "Add email"}
         </button>
       </form>
-      {account.pendingEmail ? (
+      {/* After saving, the status line below already says to check the inbox. */}
+      {account.pendingEmail && !status ? (
         <p className="account-email-pending">Waiting for you to confirm {account.pendingEmail} (check your inbox).</p>
       ) : null}
       <StatusLine status={status} />

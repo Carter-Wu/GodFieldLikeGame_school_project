@@ -6,7 +6,9 @@ import { cardRarity, createCardInstance, type Card } from "../src/model/cardType
 import { allCards, allClasses, findCardById, findClassById, useLocalCatalog } from "../src/model/catalog.ts";
 import {
   AP_RULES,
+  CLASH_RULES,
   cardAction,
+  cpuClashCount,
   checkPlan,
   createBattle,
   computeCurrentStats,
@@ -193,6 +195,8 @@ describe("AP and multi-card turns", () => {
     expect(b.cpu.hp).toBe(hp); // the fighter is untouched
     expect(b.cpu.field).toHaveLength(0);
     expect(plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0]?.killed).toBe(true);
+    // The recap uses the uid to find which monster to hit on the shown field.
+    expect(plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0]?.uid).toBe(skeleton.uid);
   });
 
   it("makes the ultimate hit a guard first, and keeps its target over the wire", () => {
@@ -205,11 +209,100 @@ describe("AP and multi-card turns", () => {
     expect(fromClientAction(b.player, b.cpu, toClientAction(action))?.ultimateTarget).toEqual({ kind: "monster", uid: guard.uid });
   });
 
+  it("records a monster summoned and destroyed in the same round, for the recap", () => {
+    // The guard comes down in setup, then soaks the ultimate aimed at its owner and falls.
+    const b = freshBattle("pyromancer", "guardian");
+    b.player.ultimateMeter = b.player.classDef.ultimate.cost;
+    const ult = planAction(b.player, [], true, { ultimateTarget: { kind: "fighter" }, opponent: b.cpu })!;
+    const hp = b.cpu.hp;
+    resolveRound(b, ult, play(b.cpu, "stone_sentinel"));
+    expect(b.cpu.field).toHaveLength(0);
+    expect(b.cpu.hp).toBe(hp);
+    const summon = plays(b.cpu)[0]!;
+    expect(summon.summonedMonsters?.map((m) => [m.name, m.hp])).toEqual([["Stone Sentinel", 12]]);
+    const hit = plays(b.player).find((p) => p.kind === "ultimate")?.fieldHits[0];
+    expect(hit).toMatchObject({ target: "Stone Sentinel", uid: summon.summonedMonsters?.[0]?.uid, killed: true });
+  });
+
   it("adds a card's ultimate charge to the meter", () => {
     const b = freshBattle("craftsman");
     const regen = b.player.classDef.baseStats.ur;
     resolveRound(b, play(b.player, "whetstone"), NOTHING); // +4 UR
     expect(b.player.ultimateMeter).toBe(4 + regen);
+  });
+});
+
+describe("ultimate clash", () => {
+  // Both sides fire their ultimate (pyromancer mirror: 18 damage each).
+  function clashBattle(): { b: Battle; p: Action; c: Action } {
+    const b = freshBattle("pyromancer", "pyromancer");
+    for (const f of [b.player, b.cpu]) f.ultimateMeter = f.classDef.ultimate.cost;
+    const p = ultimateAction(b.player);
+    const c = ultimateAction(b.cpu);
+    if (!p || !c) throw new Error("ultimates not charged");
+    return { b, p, c };
+  }
+  const ult = (f: Fighter): PlayRecord | undefined => plays(f).find((x) => x.kind === "ultimate");
+
+  it("the higher press count wins: only the winner's ultimate fires, both meters are spent", () => {
+    const { b, p, c } = clashBattle();
+    const hp = b.player.hp;
+    const cpuHp = b.cpu.hp;
+    resolveRound(b, p, c, { playerCount: 20, cpuCount: 12 });
+    expect(b.player.lastTurn?.clash).toEqual({ mine: 20, theirs: 12, won: true });
+    expect(b.cpu.lastTurn?.clash).toEqual({ mine: 12, theirs: 20, won: false });
+    expect(ult(b.player)?.cancelled).toBeNull();
+    expect(ult(b.cpu)?.cancelled).toBe("clash_lost");
+    expect(b.player.hp).toBe(hp);
+    expect(cpuHp - b.cpu.hp).toBe(b.player.classDef.ultimate.damage);
+    expect(b.player.ultimateMeter).toBe(b.cpu.ultimateMeter); // same class: both paid, both regen the same
+    expect(b.cpu.ultimateMeter).toBeLessThan(b.cpu.classDef.ultimate.cost);
+  });
+
+  it("the second slot can win too", () => {
+    const { b, p, c } = clashBattle();
+    const cpuHp = b.cpu.hp;
+    resolveRound(b, p, c, { playerCount: 3, cpuCount: 30 });
+    expect(ult(b.player)?.cancelled).toBe("clash_lost");
+    expect(b.cpu.hp).toBe(cpuHp);
+    expect(b.player.hp).toBeLessThan(b.player.maxHp);
+  });
+
+  it("equal counts go to the round's dice", () => {
+    const { b, p, c } = clashBattle();
+    const rolls = [0.1, 0.9]; // player 1, cpu 6
+    setRandomSource(() => rolls.shift() ?? 0.5);
+    resolveRound(b, p, c, { playerCount: 15, cpuCount: 15 });
+    expect(b.player.lastTurn?.dice).toBe(1);
+    expect(b.cpu.lastTurn?.clash?.won).toBe(true);
+    expect(ult(b.player)?.cancelled).toBe("clash_lost");
+  });
+
+  it("no clash when only one side fires its ultimate", () => {
+    const b = freshBattle("pyromancer", "pyromancer");
+    b.player.ultimateMeter = b.player.classDef.ultimate.cost;
+    resolveRound(b, ultimateAction(b.player)!, NOTHING, { playerCount: 0, cpuCount: 50 });
+    expect(b.player.lastTurn?.clash).toBeNull();
+    expect(ult(b.player)?.cancelled).toBeNull();
+  });
+
+  it("still resolves when no counts are given, and clamps silly counts", () => {
+    const { b, p, c } = clashBattle();
+    resolveRound(b, p, c);
+    expect([ult(b.player)?.cancelled, ult(b.cpu)?.cancelled].filter((x) => x === "clash_lost")).toHaveLength(1);
+
+    const second = clashBattle();
+    resolveRound(second.b, second.p, second.c, { playerCount: 1e9, cpuCount: -5 });
+    expect(second.b.player.lastTurn?.clash).toEqual({ mine: CLASH_RULES.maxCount, theirs: 0, won: true });
+  });
+
+  it("the CPU's press count stays in its range", () => {
+    for (const r of [0, 0.5, 0.999]) {
+      setRandomSource(() => r);
+      const n = cpuClashCount();
+      expect(n).toBeGreaterThanOrEqual(CLASH_RULES.cpuMin);
+      expect(n).toBeLessThanOrEqual(CLASH_RULES.cpuMax);
+    }
   });
 });
 
@@ -362,6 +455,7 @@ describe("monsters", () => {
     resolveRound(b, orders(b, [{ uid: b.player.field[0]!.uid, use: "attack", target: { kind: "monster", uid: imp.uid } }]), NOTHING);
     expect(b.cpu.hp).toBe(hp);
     expect(imp.hp).toBe(6 - 2);
+    expect(b.player.lastTurn?.monsterHits[0]?.targetUid).toBe(imp.uid);
   });
 
   it("use their ability for its AP cost", () => {

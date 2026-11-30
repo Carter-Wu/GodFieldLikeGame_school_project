@@ -3,7 +3,8 @@
 // battle log column) says what to do next and highlights where to click.
 // Clicks that don't fit the current step are refused with a nudge, so every
 // lesson happens in order: playing a card, AP, End turn, resistances,
-// defending, monsters and their orders, targets, statuses, the ultimate.
+// defending, monsters and their orders, targets, statuses, the ultimate and
+// the ultimate clash.
 //
 // Each scripted round is a list of steps. "Info" steps wait for Next; the
 // others are done when the turn being planned satisfies them (a card picked,
@@ -16,6 +17,7 @@ import { BattleScene, LAYOUT, type BattleSceneData, type ResultAction } from "./
 import {
   createBattle,
   isBattleOver,
+  isUltimateClash,
   passAction,
   planAction,
   resolveRound,
@@ -33,9 +35,10 @@ import { COLORS, FONT_DISPLAY, FONT_FAMILY, FONT_NUM, GOLD, GOLD_CSS, UI_COLORS,
 
 const PLAYER_CLASS = "pyromancer";
 const DUMMY_LABEL = "Training Dummy";
-// Soft on purpose: the scripted rounds bring it down by round 5. No ATK of
-// its own, so Heat Shroud and your ER still stop its Fire Lance completely.
-const DUMMY_STATS = { hp: 40, def: 1, mr: 1, er: 1, atk: 0 };
+// Soft on purpose: the scripted rounds bring it down in round 6 (it has 28
+// HP going into the clash in round 5, 8 after it). No ATK of its own, so
+// Heat Shroud and your ER still stop its Fire Lance completely.
+const DUMMY_STATS = { hp: 58, def: 1, mr: 1, er: 1, atk: 0 };
 
 // Cards that sit in the hand without being part of the lesson.
 const FILLER = ["stoke_the_flame", "scorch", "fireball"];
@@ -67,6 +70,7 @@ interface ScriptedRound {
   hand: string[]; // the player's hand this round
   cpu: (s: TutorialBattleScene) => Action;
   steps: Step[];
+  dummyUltimate?: boolean; // the dummy's ultimate is charged: it fires it too (a clash)
 }
 
 // --- step helpers ------------------------------------------------------------
@@ -106,7 +110,7 @@ const endTurnStep = (id: string, text: string): Step => ({
 
 // One side's scripted turn: these hand cards (by catalog id), aimed at the
 // opponent's fighter, plus monster orders.
-function cpuTurn(s: TutorialBattleScene, cardIds: string[], orders: MonsterOrder[] = []): Action {
+function cpuTurn(s: TutorialBattleScene, cardIds: string[], orders: MonsterOrder[] = [], ultimate = false): Action {
   const cpu = s.battle.cpu;
   const ids: number[] = [];
   const targets: Record<number, Target> = {};
@@ -116,7 +120,23 @@ function cpuTurn(s: TutorialBattleScene, cardIds: string[], orders: MonsterOrder
     ids.push(card.id);
     targets[card.id] = { kind: "fighter" };
   }
-  return planAction(cpu, ids, false, { targets, orders, opponent: s.battle.player }) ?? passAction();
+  const ultimateTarget: Target | null = ultimate ? { kind: "fighter" } : null;
+  return planAction(cpu, ids, ultimate, { targets, orders, ultimateTarget, opponent: s.battle.player }) ?? passAction();
+}
+
+// "Add your ultimate to this turn": the badge, then aim it at the dummy.
+function ultimateStep(id: string, intro: string): Step {
+  return {
+    id,
+    title: "Ultimate",
+    text: (s) =>
+      s.targeting?.kind === "ultimate"
+        ? `Aim it at the ${DUMMY_LABEL}.\n\nLike an attack card, your ultimate hits the target you pick.`
+        : `${intro}\n\nClick your class badge to add it to this turn. It costs no AP.`,
+    allow: { kind: "ultimate" },
+    done: (s) => s.stagedUltimate,
+    focus: (s) => (s.targeting?.kind === "ultimate" ? LAYOUT.cpuStrip : LAYOUT.classBadge),
+  };
 }
 
 const SCRIPT: ScriptedRound[] = [
@@ -305,10 +325,12 @@ const SCRIPT: ScriptedRound[] = [
       endTurnStep("end-4", "Press End turn.\n\nYour ultimate is already charged (the glowing badge). Save it for next round."),
     ],
   },
-  // Round 5 (6 AP): statuses, synergy, the ultimate.
+  // Round 5 (6 AP): statuses, synergy, the ultimate, and the ultimate clash
+  // (the dummy fires its ultimate too; the tutorial makes sure you win).
   {
     hand: ["ember_dart", "fire_lance", "heat_shroud", ...FILLER],
-    cpu: (s) => cpuTurn(s, ["ember_dart"]),
+    cpu: (s) => cpuTurn(s, ["ember_dart"], [], true),
+    dummyUltimate: true,
     steps: [
       {
         id: "burn",
@@ -334,17 +356,30 @@ const SCRIPT: ScriptedRound[] = [
         },
         focus: () => LAYOUT.playerStrip,
       },
+      ultimateStep("ult", "Your ultimate is charged!"),
       {
-        id: "ult",
-        title: "Ultimate",
-        text: (s) =>
-          s.targeting?.kind === "ultimate"
-            ? `Aim it at the ${DUMMY_LABEL}.\n\nLike an attack card, your ultimate hits the target you pick.`
-            : "Your ultimate is charged!\n\nClick your class badge to add it to this turn. It costs no AP.",
-        allow: { kind: "ultimate" },
-        done: (s) => s.stagedUltimate,
-        focus: (s) => (s.targeting?.kind === "ultimate" ? LAYOUT.cpuStrip : LAYOUT.classBadge),
+        id: "clash",
+        title: "Ultimate clash!",
+        info: true,
+        text: () =>
+          `The ${DUMMY_LABEL}'s ultimate is charged too, and it's firing it this round.\n\n` +
+          "When both fighters fire their ultimate in the same round, it's an Ultimate Clash: " +
+          "you both mash, and only the winner's ultimate fires. The loser's is overpowered, " +
+          "and its meter is still spent.",
+        focus: () => LAYOUT.cpuStrip,
       },
+      endTurnStep(
+        "end-5",
+        "Press End turn, then mash SPACE (or click the MASH! button) as fast as you can until time runs out!"
+      ),
+    ],
+  },
+  // Round 6 (7 AP): a monster attack order, then finish it with the ultimate.
+  {
+    hand: ["ember_dart", "fire_lance", "heat_shroud", ...FILLER],
+    cpu: (s) => cpuTurn(s, ["ember_dart"]),
+    steps: [
+      ultimateStep("ult-2", "You won the clash! Your ultimate is charged again."),
       {
         id: "imp-attack",
         title: "Attack order",
@@ -360,7 +395,7 @@ const SCRIPT: ScriptedRound[] = [
           return s.monsterMenuUid === null ? s.monsterRect("player", 0) : null;
         },
       },
-      endTurnStep("end-5", "Finish it! Press End turn."),
+      endTurnStep("end-6", "Finish it! Press End turn."),
     ],
   },
 ];
@@ -433,15 +468,15 @@ export class TutorialBattleScene extends BattleScene {
     return SCRIPT[this.battle.round - 1] ?? null;
   }
 
-  // Lay out this round's scripted hands (both sides) and keep the dummy's
-  // ultimate from ever firing.
+  // Lay out this round's scripted hands (both sides). The dummy's ultimate
+  // stays empty except in the clash round.
   dealRound(): void {
     const round = this.scripted();
     if (!round || isBattleOver(this.battle)) return;
     const { player, cpu } = this.battle;
     player.hand = round.hand.map(cardInstance);
     cpu.hand = ["ember_dart", "ember_dart", "fire_lance", "flame_imp", "heat_shroud", "scorch"].map(cardInstance);
-    cpu.ultimateMeter = 0;
+    cpu.ultimateMeter = round.dummyUltimate ? cpu.classDef.ultimate.cost : 0;
     // The script says the ultimate is charged from round 4 on, whatever its
     // cost is tuned to.
     if (this.battle.round >= 4) player.ultimateMeter = Math.max(player.ultimateMeter, player.classDef.ultimate.cost);
@@ -473,10 +508,24 @@ export class TutorialBattleScene extends BattleScene {
     if (!round) return super.commitAction(action);
     this.clearPlanning();
     this.pendingTurn = { cards: action.cards, ultimate: action.ultimate, round: this.battle.round };
-    const before = this.currentHp();
-    resolveRound(this.battle, action, round.cpu(this));
-    this.dealRound();
-    void this.presentRound(before);
+    const before = this.roundStart();
+    const cpuAction = round.cpu(this);
+    if (!isUltimateClash(action, cpuAction)) {
+      resolveRound(this.battle, action, cpuAction);
+      this.dealRound();
+      void this.presentRound(before);
+      return;
+    }
+    // The clash round: mash for real, but the dummy always comes up just
+    // short, so the player wins whatever they press.
+    void this.playClash().then((count) => {
+      if (!this.sys.isActive()) return;
+      const playerCount = Math.max(1, count);
+      const cpuCount = Math.max(0, Math.min(playerCount - 1, 12));
+      resolveRound(this.battle, action, cpuAction, { playerCount, cpuCount });
+      this.dealRound();
+      void this.presentRound(before);
+    });
   }
 
   // --- the coach -------------------------------------------------------------
