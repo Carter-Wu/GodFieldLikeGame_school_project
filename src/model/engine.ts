@@ -49,6 +49,11 @@
 //   means "don't consume this on the first hit it blocks").
 // - CONDITIONAL effects are accepted but are currently no-ops.
 
+import { LAVA_CLIMB_RULES, type LavaClimbOutcome } from "./lavaClimb.ts";
+import { HOLD_THE_LINE_RULES, type HoldTheLineOutcome } from "./holdTheLine.ts";
+import { BARRAGE_TOTAL_MS, SHADOW_BARRAGE_RULES, type ShadowBarrageOutcome } from "./shadowBarrage.ts";
+import { GRAVE_HORDE_RULES, HORDE_TOTAL_MS, type GraveHordeOutcome } from "./graveHorde.ts";
+import { WORKSHOP_OUTCOMES, WORKSHOP_RULES, WORKSHOP_TOTAL_MS, workshopMultiplier, type WorkshopOutcome } from "./workshopTrials.ts";
 import { shuffle } from "./util.ts";
 import { resolveSynergies } from "./synergies.ts";
 import { EFFECT_KIND, MODIFIER_MODE, STATUS, type ApplyStatusEffect, type Effect, type StatusId } from "./effects.ts";
@@ -131,6 +136,168 @@ export interface ClashRecord {
 
 export function isUltimateClash(a: Action, b: Action): boolean {
   return a.ultimate && b.ultimate;
+}
+
+// --- class ultimate QTEs ------------------------------------------------------
+// Some classes' ultimates come with their own QTE when they fire on their
+// own (not in a clash): it runs before the round resolves and changes the
+// ultimate -- scales its damage, or adds damage and summons. The QTE itself runs outside the engine (the scene, or
+// the online server); its outcome is handed to resolveRound.
+// - pyromancer: "lava_climb" (src/model/lavaClimb.ts)
+// - guardian: "hold_the_line" (src/model/holdTheLine.ts)
+// - black_mage: "shadow_barrage" (src/model/shadowBarrage.ts)
+// - necromancer: "grave_horde" (src/model/graveHorde.ts)
+// - craftsman: "workshop_trials" (src/model/workshopTrials.ts)
+export type UltimateQteKind = "lava_climb" | "hold_the_line" | "shadow_barrage" | "grave_horde" | "workshop_trials";
+export type UltimateQteOutcome = LavaClimbOutcome | HoldTheLineOutcome | ShadowBarrageOutcome | GraveHordeOutcome | WorkshopOutcome;
+
+export const ULTIMATE_QTES: Partial<Record<string, UltimateQteKind>> = {
+  pyromancer: "lava_climb",
+  guardian: "hold_the_line",
+  black_mage: "shadow_barrage",
+  necromancer: "grave_horde",
+  craftsman: "workshop_trials",
+};
+
+// Extra damage / extra summons an outcome adds to the ultimate.
+export interface UltimateQteBonus {
+  damage: number;
+  summons: number; // added to each summon effect's count
+}
+
+const NO_BONUS: UltimateQteBonus = { damage: 0, summons: 0 };
+
+export interface UltimateQteKindInfo {
+  // Each outcome and the multiplier it puts on the ultimate's damage (1 =
+  // unchanged; every outcome is listed here).
+  multipliers: Partial<Record<UltimateQteOutcome, number>>;
+  // Outcomes that add damage / summons on top.
+  bonuses?: Partial<Record<UltimateQteOutcome, UltimateQteBonus>>;
+  // The multiplier also scales the ultimate's stat boosts (its STAT_MODIFIER
+  // effects), not just its damage.
+  scalesBoosts?: boolean;
+  // Online, who settles it:
+  // - "caster" / "opponent": that player's browser runs the QTE and reports
+  //   the outcome; the other one's inputs are relayed to it. Its own side's
+  //   win (`runnerWins`) only counts once the full time could have run.
+  // - "server": both send their inputs and the server settles it.
+  runner: "caster" | "opponent" | "server";
+  runnerWins?: UltimateQteOutcome;
+  timing: { leadInMs: number; durationMs: number; graceMs: number };
+  log: Partial<Record<UltimateQteOutcome, string>>; // "{name}" = the caster
+}
+
+export const ULTIMATE_QTE_KINDS: Record<UltimateQteKind, UltimateQteKindInfo> = {
+  lava_climb: {
+    multipliers: { caught: LAVA_CLIMB_RULES.caughtMultiplier, escaped: LAVA_CLIMB_RULES.escapedMultiplier },
+    runner: "opponent", // the climber
+    runnerWins: "escaped",
+    timing: LAVA_CLIMB_RULES,
+    log: {
+      caught: "The lava swallows the knight! {name}'s ultimate burns hotter",
+      escaped: "The knight outclimbs the lava! {name}'s ultimate is weakened",
+    },
+  },
+  hold_the_line: {
+    multipliers: {
+      held: HOLD_THE_LINE_RULES.multipliers[0],
+      grazed: HOLD_THE_LINE_RULES.multipliers[1],
+      cracked: HOLD_THE_LINE_RULES.multipliers[2],
+      broken: HOLD_THE_LINE_RULES.multipliers[3],
+    },
+    runner: "server",
+    timing: HOLD_THE_LINE_RULES,
+    log: {
+      held: "The line holds against every arrow! {name}'s ultimate crashes in harder",
+      grazed: "One arrow slips through, but the line holds! {name}'s ultimate hits harder",
+      cracked: "Two arrows crack the wall. {name}'s ultimate lands as usual",
+      broken: "Every arrow gets through! {name}'s ultimate is weakened",
+    },
+  },
+  shadow_barrage: {
+    multipliers: Object.fromEntries(SHADOW_BARRAGE_RULES.tiers.map((t) => [t.outcome, t.multiplier])),
+    runner: "server",
+    // The last sphere can land a travel time after casting ends.
+    timing: { leadInMs: SHADOW_BARRAGE_RULES.leadInMs, durationMs: BARRAGE_TOTAL_MS, graceMs: SHADOW_BARRAGE_RULES.graceMs },
+    log: {
+      warded: "The forcefield turns the shadows aside! {name}'s ultimate is weakened",
+      strained: "The forcefield strains under the barrage. {name}'s ultimate lands as usual",
+      pierced: "Shadows pierce the forcefield! {name}'s ultimate hits harder",
+      shattered: "The barrage shatters the forcefield! {name}'s ultimate crashes in harder",
+    },
+  },
+  grave_horde: {
+    multipliers: { survived: 1, overwhelmed: 1 },
+    bonuses: { overwhelmed: GRAVE_HORDE_RULES.overwhelmedBonus },
+    runner: "server",
+    // The last zombie can attack a walk + parry window after typing ends.
+    timing: { leadInMs: GRAVE_HORDE_RULES.leadInMs, durationMs: HORDE_TOTAL_MS, graceMs: GRAVE_HORDE_RULES.graceMs },
+    log: {
+      survived: "The horde is cut down! {name}'s ultimate rises as usual",
+      overwhelmed: "The horde overwhelms its foe! {name}'s ultimate raises one more and hits harder",
+    },
+  },
+  workshop_trials: {
+    multipliers: Object.fromEntries(WORKSHOP_OUTCOMES.map((o) => [o, workshopMultiplier(o)])),
+    scalesBoosts: true,
+    runner: "server",
+    timing: { leadInMs: WORKSHOP_RULES.leadInMs, durationMs: WORKSHOP_TOTAL_MS, graceMs: WORKSHOP_RULES.graceMs },
+    log: Object.fromEntries(
+      WORKSHOP_OUTCOMES.map((o) => {
+        const c = Number(o[1]);
+        const p = Number(o[3]);
+        return [o, `The workshop trials end ${c}–${p}: {name}'s ultimate is ${c > p ? "a finer piece" : c < p ? "a rougher piece" : "as crafted"}`];
+      })
+    ),
+  },
+};
+
+// Whether `outcome` is one of `kind`'s outcomes.
+export function isQteOutcome(kind: UltimateQteKind, outcome: unknown): outcome is UltimateQteOutcome {
+  return typeof outcome === "string" && outcome in ULTIMATE_QTE_KINDS[kind].multipliers;
+}
+
+// The outcome the online runner's own side wants (see `runner`), if a browser runs it.
+export function runnerFavoredOutcome(kind: UltimateQteKind): UltimateQteOutcome | null {
+  return ULTIMATE_QTE_KINDS[kind].runnerWins ?? null;
+}
+
+export interface UltimateQte {
+  side: "player" | "cpu"; // whose ultimate it is (player 1 / player 2 online)
+  kind: UltimateQteKind;
+}
+
+// The outcome handed to resolveRound.
+export interface UltimateQteResult extends UltimateQte {
+  outcome: UltimateQteOutcome;
+}
+
+// Kept on the caster's TurnRecord for the recap.
+export interface UltimateQteRecord {
+  kind: UltimateQteKind;
+  outcome: UltimateQteOutcome;
+  multiplier: number;
+  bonus?: UltimateQteBonus; // set when the outcome added damage / summons
+}
+
+// The QTE this round needs, if any: exactly one side fires its ultimate
+// (both = a clash instead) and its class has one.
+export function ultimateQteFor(battle: Battle, playerAction: Action, cpuAction: Action): UltimateQte | null {
+  if (isUltimateClash(playerAction, cpuAction)) return null;
+  const side = playerAction.ultimate ? "player" : cpuAction.ultimate ? "cpu" : null;
+  if (!side) return null;
+  const classDef = battle[side].classDef;
+  const kind = ULTIMATE_QTES[classDef.id];
+  if (!kind || (classDef.ultimate.damage ?? 0) <= 0) return null;
+  return { side, kind };
+}
+
+export function ultimateQteMultiplier(result: Pick<UltimateQteResult, "kind" | "outcome">): number {
+  return ULTIMATE_QTE_KINDS[result.kind].multipliers[result.outcome] ?? 1;
+}
+
+export function ultimateQteBonus(result: Pick<UltimateQteResult, "kind" | "outcome">): UltimateQteBonus {
+  return ULTIMATE_QTE_KINDS[result.kind].bonuses?.[result.outcome] ?? NO_BONUS;
 }
 
 export function cpuClashCount(): number {
@@ -279,6 +446,7 @@ export interface TurnRecord {
   monsterHits: MonsterHit[]; // made by this fighter's monsters
   statusTicks: StatusTick[]; // end-of-round status damage this fighter took
   clash?: ClashRecord | null; // set when both sides fired their ultimate this round
+  ultimateQte?: UltimateQteRecord | null; // set when this side's ultimate ran its class QTE
 }
 
 export interface Fighter {
@@ -874,10 +1042,20 @@ function commitCardHousekeeping(actor: Fighter, card: Card): void {
 
 // The ultimate's damage lands on its target like an attack card's would (a
 // guard monster takes it first), but ignores defends and resistances.
-function useUltimate(actor: Fighter, opponent: Fighter, play: PlayRecord, round: number, target: Target | null): HitResult {
+// `multiplier` and `bonus` come from the class's ultimate QTE (none without one).
+function useUltimate(
+  actor: Fighter,
+  opponent: Fighter,
+  play: PlayRecord,
+  round: number,
+  target: Target | null,
+  multiplier = 1,
+  bonus: UltimateQteBonus = NO_BONUS,
+  scaleBoosts = false
+): HitResult {
   const ultimate = actor.classDef.ultimate;
   actor.ultimateMeter -= ultimate.cost;
-  const damage = ultimate.damage ?? 0;
+  const damage = Math.round((ultimate.damage ?? 0) * multiplier) + bonus.damage;
   let dealt = 0;
   if (damage > 0) {
     const monster = landingMonster(opponent, target);
@@ -890,7 +1068,12 @@ function useUltimate(actor: Fighter, opponent: Fighter, play: PlayRecord, round:
       dealt = damage;
     }
   }
-  if (ultimate.effects?.length) applyEffects(actor, actor, ultimate.effects, ultimate.duration ?? 3, play, round);
+  const effects = (ultimate.effects ?? []).map((e) => {
+    if (e.kind === EFFECT_KIND.SUMMON && bonus.summons) return { ...e, count: (e.count ?? 1) + bonus.summons };
+    if (e.kind === EFFECT_KIND.STAT_MODIFIER && scaleBoosts && multiplier !== 1) return { ...e, amount: Math.round(e.amount * multiplier) };
+    return e;
+  });
+  if (effects.length) applyEffects(actor, actor, effects, ultimate.duration ?? 3, play, round);
   return { damage: dealt, guarded: 0, resisted: 0 };
 }
 
@@ -1089,6 +1272,9 @@ interface Side {
   ultimatePlay: PlayRecord | null;
   interruptsPending: number; // the opponent landed this many "interrupts" cards
   clashLost: boolean; // lost the ultimate clash: its ultimate is cancelled (meter still spent)
+  ultimateMultiplier: number; // from its class QTE (1 without one)
+  ultimateBonus: UltimateQteBonus; // likewise
+  ultimateScalesBoosts: boolean; // the multiplier scales its stat boosts too
 }
 
 // One die per side per round, rolled the first time a tie between the two
@@ -1250,7 +1436,7 @@ function resolveDamagePhase(battle: Battle, sides: [Side, Side]): void {
       return;
     }
     if (!card) {
-      const hit = useUltimate(actor, opponent, play, battle.round, side.action.ultimateTarget ?? null);
+      const hit = useUltimate(actor, opponent, play, battle.round, side.action.ultimateTarget ?? null, side.ultimateMultiplier, side.ultimateBonus, side.ultimateScalesBoosts);
       play.damage = hit.damage;
       const onMonster = play.fieldHits[0];
       addLog(
@@ -1373,11 +1559,14 @@ function makeSide(actor: Fighter, opponent: Fighter, action: Action, round: numb
     actor,
     opponent,
     action,
-    turn: { round, plays: [], dice: null, monsterHits: [], statusTicks: [], clash: null },
+    turn: { round, plays: [], dice: null, monsterHits: [], statusTicks: [], clash: null, ultimateQte: null },
     cardPlays: action.cards.map((card) => ({ card, play: newPlay(card) })),
     ultimatePlay: action.ultimate ? newPlay(null) : null,
     interruptsPending: 0,
     clashLost: false,
+    ultimateMultiplier: 1,
+    ultimateBonus: NO_BONUS,
+    ultimateScalesBoosts: false,
   };
 }
 
@@ -1400,13 +1589,46 @@ function resolveClash(battle: Battle, sides: [Side, Side], clash: ClashResult | 
   addLog(battle, `Ultimate clash! ${fighterName(a.actor)} ${countA} vs ${fighterName(b.actor)} ${countB} -- ${fighterName(winner.actor)} wins the clash.`);
 }
 
+// A class QTE ran for one side's ultimate: scale its damage.
+function applyUltimateQte(battle: Battle, sides: [Side, Side], qte: UltimateQteResult): void {
+  const side = qte.side === "player" ? sides[0] : sides[1];
+  const expected = ultimateQteFor(battle, sides[0].action, sides[1].action);
+  if (!expected || expected.side !== qte.side || expected.kind !== qte.kind || !isQteOutcome(qte.kind, qte.outcome)) return;
+  const multiplier = ultimateQteMultiplier(qte);
+  const bonus = ultimateQteBonus(qte);
+  side.ultimateMultiplier = multiplier;
+  side.ultimateBonus = bonus;
+  side.ultimateScalesBoosts = ULTIMATE_QTE_KINDS[qte.kind].scalesBoosts === true;
+  const hasBonus = bonus.damage > 0 || bonus.summons > 0;
+  side.turn.ultimateQte = { kind: qte.kind, outcome: qte.outcome, multiplier, ...(hasBonus ? { bonus } : {}) };
+  const line = ULTIMATE_QTE_KINDS[qte.kind].log[qte.outcome] ?? "{name}'s ultimate QTE is over";
+  const effect = hasBonus ? describeQteBonus(bonus) : `x${multiplier.toFixed(1)}`;
+  addLog(battle, `${line.replace("{name}", fighterName(side.actor))} (${effect}).`);
+}
+
+// "+2 damage, +1 summon".
+export function describeQteBonus(bonus: UltimateQteBonus): string {
+  const parts: string[] = [];
+  if (bonus.damage) parts.push(`+${bonus.damage} damage`);
+  if (bonus.summons) parts.push(`+${bonus.summons} summon${bonus.summons > 1 ? "s" : ""}`);
+  return parts.join(", ");
+}
+
 // Resolve one round from both sides' already-committed turns. playRound uses
 // this with the CPU's pick; online PvP calls it directly with both players'
 // picks once the server has collected them. Turns are assumed to have
 // passed checkPlan (planAction).
 // When both turns fire the ultimate, `clash` carries both sides' press counts
-// (see CLASH_RULES); left out, the clash goes to the dice.
-export function resolveRound(battle: Battle, playerAction: Action, cpuAction: Action, clash: ClashResult | null = null): void {
+// (see CLASH_RULES); left out, the clash goes to the dice. When one side's
+// ultimate ran its class QTE (ultimateQteFor), `qte` carries the outcome;
+// left out, the ultimate does its usual damage.
+export function resolveRound(
+  battle: Battle,
+  playerAction: Action,
+  cpuAction: Action,
+  clash: ClashResult | null = null,
+  qte: UltimateQteResult | null = null
+): void {
   if (isBattleOver(battle)) return;
 
   // Durations tick down at the start of the round, before either side's
@@ -1423,6 +1645,7 @@ export function resolveRound(battle: Battle, playerAction: Action, cpuAction: Ac
 
   addLog(battle, `-- Round ${battle.round} --`);
   if (isUltimateClash(playerAction, cpuAction)) resolveClash(battle, sides, clash);
+  else if (qte) applyUltimateQte(battle, sides, qte);
   resolveSetupPhase(battle, sides);
   resolveDamagePhase(battle, sides);
   checkOutcome(battle);

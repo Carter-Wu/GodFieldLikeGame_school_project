@@ -17,7 +17,10 @@
     "server": "tsx server/index.ts",
     "server:local": "tsx --env-file=.env.server.local server/index.ts",
     "dev:all": "npm run server:local & npm run dev:sandbox",
-    "balance": "tsx scripts/balance-sim.ts"
+    "balance": "tsx scripts/balance-sim.ts",
+    "balance:lava": "tsx scripts/lava-climb-sim.ts",
+    "balance:barrage": "tsx scripts/shadow-barrage-sim.ts",
+    "balance:horde": "tsx scripts/grave-horde-sim.ts"
   },
   "dependencies": {
     "@colyseus/core": "^0.18.19",

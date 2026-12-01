@@ -26,6 +26,7 @@ import {
   chooseCpuAction,
   cpuClashCount,
   isUltimateClash,
+  ultimateQteFor,
   resolveRound,
   describeEffect,
   isBattleOver,
@@ -36,6 +37,8 @@ import {
   type Battle,
   type Fighter,
   type TurnRecord,
+  type UltimateQte,
+  type UltimateQteOutcome,
   type Monster,
   type MonsterOrder,
   type Target,
@@ -92,6 +95,8 @@ import {
   createLobbyButton,
 } from "./resultScreen.ts";
 import { runUltimateClash, type ClashSide } from "./ultimateClash.ts";
+import { runUltimateQteOverlay, type QteChannel } from "./ultimateQteOverlay.ts";
+import { randomSeed } from "../model/lavaClimb.ts";
 import { playRoundRecap, setRecapSpeed, type MonsterRef, type RecapPanel, type RecapSide, type RoundRecapRun } from "./roundRecap.ts";
 
 // 1280x720 board layout: mirrored full-width bands at the top and above the
@@ -535,7 +540,7 @@ export class BattleScene extends Phaser.Scene {
   previewedCardId: number | null = null; // hand card shown big in the middle, waiting for a confirm click
   previewLayer!: Phaser.GameObjects.Container; // the center preview, above everything else
   pendingTurn: PendingTurn | null = null; // committed turn being resolved/replayed
-  clashPlaying = false; // the ultimate-clash mash overlay is up
+  clashPlaying = false; // a QTE overlay (ultimate clash, class ultimate QTE) is up
   logScrollIndex = 0; // pixel offset into the measured log content
   logMaxScrollIndex = 0; // max pixel offset (content height - box height)
   logTotalHeight = 0; // measured content height, set by renderLog
@@ -683,6 +688,17 @@ export class BattleScene extends Phaser.Scene {
     this.pendingTurn = { cards: action.cards, ultimate: action.ultimate, round: this.battle.round };
     const before = this.roundStart();
     const cpuAction = chooseCpuAction(this.battle);
+    // One side's ultimate has a class QTE (Pyromancer: Lava Climb): play it
+    // first, then resolve with its outcome.
+    const qte = ultimateQteFor(this.battle, action, cpuAction);
+    if (qte) {
+      void this.playUltimateQte(qte).then((outcome) => {
+        if (!this.sys.isActive()) return;
+        resolveRound(this.battle, action, cpuAction, null, outcome ? { ...qte, outcome } : null);
+        this.presentRound(before);
+      });
+      return;
+    }
     if (!isUltimateClash(action, cpuAction)) {
       resolveRound(this.battle, action, cpuAction);
       this.presentRound(before);
@@ -703,6 +719,34 @@ export class BattleScene extends Phaser.Scene {
     this.render();
     try {
       return await runUltimateClash(this, { mine: this.clashSide("player"), theirs: this.clashSide("cpu"), durationMs, leadInMs });
+    } finally {
+      this.clashPlaying = false;
+    }
+  }
+
+  // Show a class ultimate QTE overlay (ultimateQteOverlay.ts picks it by
+  // kind); resolves with its outcome (null = none, e.g. online, when this
+  // browser never heard back). `player` is always this browser's side. Turn
+  // input is locked meanwhile.
+  async playUltimateQte(
+    qte: UltimateQte,
+    options: { seed?: number; durationMs?: number; leadInMs?: number; channel?: QteChannel } = {}
+  ): Promise<UltimateQteOutcome | null> {
+    this.clashPlaying = true;
+    this.render();
+    try {
+      const caster = qte.side;
+      const other = caster === "player" ? "cpu" : "player";
+      return await runUltimateQteOverlay(this, {
+        kind: qte.kind,
+        mine: caster === "player",
+        caster: this.clashSide(caster),
+        opponent: this.clashSide(other),
+        seed: options.seed ?? randomSeed(),
+        durationMs: options.durationMs,
+        leadInMs: options.leadInMs,
+        channel: options.channel,
+      });
     } finally {
       this.clashPlaying = false;
     }

@@ -207,13 +207,13 @@ export function runUltimateClash(scene: Phaser.Scene, options: ClashOptions): Pr
 
 // --- pieces ---------------------------------------------------------------------
 
-function text(scene: Phaser.Scene, x: number, y: number, value: string, size: number, color: string): Phaser.GameObjects.Text {
+export function text(scene: Phaser.Scene, x: number, y: number, value: string, size: number, color: string): Phaser.GameObjects.Text {
   return scene.add
     .text(x, y, value, { fontFamily: FONT_FAMILY, fontSize: `${size}px`, fontStyle: "800", color })
     .setOrigin(0.5);
 }
 
-function sideBadge(scene: Phaser.Scene, x: number, y: number, side: ClashSide, color: number): Phaser.GameObjects.Container {
+export function sideBadge(scene: Phaser.Scene, x: number, y: number, side: ClashSide, color: number): Phaser.GameObjects.Container {
   const badge = scene.add.container(x, y);
   const glow = scene.add.circle(0, -6, 46, color, 0.25).setBlendMode(Phaser.BlendModes.ADD);
   badge.add(glow);
