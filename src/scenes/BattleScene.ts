@@ -3107,17 +3107,21 @@ export class BattleScene extends Phaser.Scene {
   }
 
   // Face-down card for the opponent's slot while a sent turn resolves.
-  drawCardBack(): Phaser.GameObjects.Container {
+  // Face-down card for the opponent's sent turn. Drawn at the same size as
+  // the staged cards on the player's slot so it fits inside its own slot.
+  drawCardBack(w = CARD_W * STAGE_SCALE, h = CARD_H * STAGE_SCALE): Phaser.GameObjects.Container {
     const container = this.add.container(0, 0);
     const g = this.add.graphics();
     g.fillStyle(0x1a1b1e, 1);
-    g.fillRoundedRect(0, 0, CARD_W, CARD_H, 10);
-    g.lineStyle(3, 0xc49b3a, 1);
-    g.strokeRoundedRect(0, 0, CARD_W, CARD_H, 10);
+    g.fillRoundedRect(0, 0, w, h, 10);
+    g.lineStyle(2, 0xc49b3a, 1);
+    g.strokeRoundedRect(0, 0, w, h, 10);
+    g.lineStyle(1, 0xc49b3a, 0.35);
+    g.strokeRoundedRect(6, 6, w - 12, h - 12, 7);
     const q = this.add
-      .text(CARD_W / 2, CARD_H / 2, "?", {
+      .text(w / 2, h / 2, "?", {
         fontFamily: FONT_FAMILY,
-        fontSize: "40px",
+        fontSize: `${Math.round(40 * (w / CARD_W))}px`,
         fontStyle: "800",
         color: "#c49b3a",
       })
@@ -3148,8 +3152,10 @@ export class BattleScene extends Phaser.Scene {
 
       if (key === "cpu") {
         if (pending) {
-          const back = this.drawCardBack();
-          back.setPosition(x + (SLOT_W - CARD_W) / 2, SLOT_Y + (SLOT_H - CARD_H) / 2);
+          const w = CARD_W * STAGE_SCALE;
+          const h = CARD_H * STAGE_SCALE;
+          const back = this.drawCardBack(w, h);
+          back.setPosition(x + (SLOT_W - w) / 2, SLOT_Y + (SLOT_H - h) / 2);
           this.slotsContainer.add(back);
         } else {
           this.slotsContainer.add(muted(x, "—"));
