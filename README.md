@@ -24,6 +24,9 @@ npm run lint      # ESLint
 npm run typecheck # tsc --noEmit (strict)
 npm test          # Vitest (tests/)
 npm run balance   # CPU-vs-CPU matches between every pair of classes; prints each class's win rates
+npm run balance:lava   # Lava Climb: CPU climbers vs CPU mashers; prints how often the lava wins
+npm run balance:barrage   # Shadow Barrage: CPU Black Mages vs CPU shields; prints the share of spheres that hit
+npm run balance:horde   # Grave Horde: CPU Necromancers vs CPU fighters; prints how often the fighter is overwhelmed
 ```
 
 `legacy/` isn't part of the production build — its scripts are plain global `<script>` tags with
@@ -218,15 +221,46 @@ rules are the same in both modes. A private room is a private Colyseus room whos
   private rooms are friendly games and are not recorded. A mid-battle forfeit
   closes the room with no rematch.
 - **Messages.** Browser → server: `pick` (the turn), `clash` (`{ count }`, my mash count for an
-  ultimate clash), `rematch`. Server → browser: `state` (`RandomMatchView` in
-  `src/online/randomMatchView.ts`, with `turnMsLeft`, `opponentReconnectMsLeft`, `game`,
-  `rematchMsLeft`, `myRematch`, `opponentRematch`, `clashMsLeft`, `myClashSent`) and
-  `rematchEnded` (`"timeout"` | `"opponentLeft"`).
+  ultimate clash), `qteIn` / `qteSnap` (a class ultimate QTE's input / snapshot, below),
+  `rematch`. Server → browser: `state` (`RandomMatchView` in `src/online/randomMatchView.ts`,
+  with `turnMsLeft`, `opponentReconnectMsLeft`, `game`, `rematchMsLeft`, `myRematch`,
+  `opponentRematch`, `clashMsLeft`, `myClashSent`, `ultimateQte`), `qteIn` / `qteSnap` (relayed
+  to the other player) and `rematchEnded` (`"timeout"` | `"opponentLeft"`).
 - **Ultimate clash.** When both picks fire the ultimate, the server holds the round instead of
   resolving it: the turn timer stops and `clashMsLeft` is set (lead-in + mashing + grace, see
   `CLASH_RULES`). Each browser shows the mash overlay and sends its count; the server clamps it
   to `CLASH_RULES.maxCount` and resolves once both arrive, or when the window closes (a missing
   count is 0).
+- **Class ultimate QTEs (Lava Climb, Hold the Line).** When only one pick fires its ultimate and
+  its class has a QTE (`ULTIMATE_QTES`), the server holds the round, stops the turn timer and sets
+  `ultimateQte` (kind, seed, whether it's my ultimate, time left). Who settles it is
+  `ULTIMATE_QTE_KINDS[kind].runner`:
+  - **Lava Climb: the climber's browser.** The Pyromancer sends its tap total as `qteIn`
+    (`{ total }`, capped at `LAVA_CLIMB_RULES.maxTapRate` per second), which the server relays to
+    the climber; the climber's browser runs the climb and sends snapshots (`qteSnap`), relayed back
+    so the Pyromancer sees the knight. A snapshot with an outcome resolves the round; "escaped" only
+    counts once the full time could have run. The climber's browser is trusted with the outcome.
+  - **Hold the Line: the server.** Both players send their pick for the open round as `qteIn`
+    (`{ round, lane }`, the last one counts). When a round's picks close the server settles it (a
+    missing pick = a random lane) and sends both players all results so far as `qteSnap`
+    (`{ rounds }`); after the third round's reveal it resolves the round.
+  - **Shadow Barrage: the server.** The Black Mage sends each key (`{ key, t }`) and the shield
+    each click (`{ sphere, which, t }`), stamped with the player's own time; the server takes that
+    time if it's within `BARRAGE_INPUT_WINDOW` of its clock, plays the input into its copy of the
+    barrage (same seed, so the combos and targets match), lands spheres every 50 ms (200 ms late,
+    so a click sent just before a landing still counts) and sends both players a snapshot
+    (`qteSnap`) whenever something changes. The Black Mage's own combo and casts show at once,
+    predicted in the browser.
+  - **Workshop Trials: the server.** Each player sends their answer to each puzzle
+    (`{ puzzle, answer, t }`); the server checks it against the seed's puzzles, fails puzzles
+    whose time runs out, and sends both players the results (`{ craftsman, opponent, outcome }`).
+  - **Grave Horde: the server.** The same way: the Necromancer sends each finished word
+    (`{ word, text, t }`, checked against the seed's words) and the fighter each slash
+    (`{ slash: [x0, y0, x1, y1], t }`, in the 1280x720 view; the server checks it crosses the
+    zombie along its cut); the server lands attacks every 50 ms (200 ms late) and sends snapshots.
+
+  No outcome before the window closes = no multiplier. The overlay per kind and the channel
+  adapters are in `src/scenes/ultimateQteOverlay.ts`.
 - **Running it locally.** `npm run dev:all` starts the server on `:2567`, but `.env.sandbox`
   points the browser at the Railway server; put `VITE_COLYSEUS_URL=ws://localhost:2567` in
   `.env.sandbox.local` to use the local one. The server needs `SUPABASE_URL` and the matching

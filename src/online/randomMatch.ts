@@ -41,6 +41,13 @@ export class RandomMatch {
   opponentDeadline: number | null = null;
   rematchDeadline: number | null = null; // while the post-battle rematch window is open
   clashDeadline: number | null = null; // while an ultimate clash is waiting for my count
+  // While a class ultimate QTE runs: when the server settles it, and what
+  // was relayed to me -- the other side's inputs (I run it) or the runner's
+  // latest snapshot (I don't). See src/scenes/ultimateQteOverlay.ts.
+  qteDeadline: number | null = null;
+  qteSeed: number | null = null;
+  qteInputs: unknown[] = [];
+  qteSnapshot: unknown = null;
   rematchEnded: RematchEndReason | null = null; // why the room closed without a rematch
   private viewListeners = new Set<(view: RandomMatchView) => void>();
   private errorListeners = new Set<(message: string) => void>();
@@ -60,6 +67,12 @@ export class RandomMatch {
       this.opponentDeadline = view.opponentReconnectMsLeft === null ? null : now + view.opponentReconnectMsLeft;
       this.rematchDeadline = view.rematchMsLeft === null ? null : now + view.rematchMsLeft;
       this.clashDeadline = view.clashMsLeft === null ? null : now + view.clashMsLeft;
+      this.qteDeadline = view.ultimateQte ? now + view.ultimateQte.msLeft : null;
+      if (view.ultimateQte && view.ultimateQte.seed !== this.qteSeed) {
+        this.qteSeed = view.ultimateQte.seed;
+        this.qteInputs = [];
+        this.qteSnapshot = null;
+      }
       // A rematch started: the battle screen starts over instead of updating.
       if (newGame) for (const l of this.newGameListeners) l();
       else for (const l of this.viewListeners) l(view);
@@ -74,6 +87,12 @@ export class RandomMatch {
       for (const l of this.errorListeners) l(message);
     });
     room.onMessage("waiting", () => {});
+    room.onMessage("qteIn", (input: unknown) => {
+      this.qteInputs.push(input);
+    });
+    room.onMessage("qteSnap", (snapshot: unknown) => {
+      this.qteSnapshot = snapshot;
+    });
     // Wifi blip / sleeping laptop: the SDK reconnects on its own.
     room.onDrop(() => {
       this.reconnecting = true;
@@ -135,6 +154,15 @@ export class RandomMatch {
   // My press count for this round's ultimate clash; the server clamps it.
   sendClash(count: number): void {
     if (!this.closed) this.room.send("clash", { count });
+  }
+
+  // Class ultimate QTE: my input (I don't run it) / my snapshot (I do).
+  sendQteInput(input: unknown): void {
+    if (!this.closed) this.room.send("qteIn", input);
+  }
+
+  sendQteSnapshot(snapshot: unknown): void {
+    if (!this.closed) this.room.send("qteSnap", snapshot);
   }
 
   leave(): void {

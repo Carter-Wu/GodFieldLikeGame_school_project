@@ -3,6 +3,7 @@
 // server and the browser can import it.
 import type { SerializedFighter } from "../model/serialize.ts";
 import type { MatchReward } from "../model/shop.ts";
+import type { UltimateQteKind } from "../model/engine.ts";
 
 export interface RandomMatchView {
   round: number;
@@ -25,6 +26,10 @@ export interface RandomMatchView {
   // left to send my mash count ("clash" message), and whether I already did.
   clashMsLeft: number | null;
   myClashSent: boolean;
+  // Set while a class ultimate QTE (ULTIMATE_QTES) is running: which one,
+  // its seed, whether it's my ultimate, and time left until the server
+  // settles it. Inputs / snapshots go over "qteIn" / "qteSnap" messages.
+  ultimateQte: { kind: UltimateQteKind; seed: number; mine: boolean; msLeft: number } | null;
 }
 
 // Sent as "rematchEnded" just before the room closes after a battle.

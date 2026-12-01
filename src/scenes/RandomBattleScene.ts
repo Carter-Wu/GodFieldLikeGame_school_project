@@ -6,7 +6,8 @@ import { BattleScene, type BattleSceneData, type ResultAction } from "./BattleSc
 import { COLORS, FONT_DISPLAY, FONT_NUM, FONT_UI, GOLD, GOLD_CSS, type Button } from "./theme.ts";
 import { RESULT_TEXT } from "./resultScreen.ts";
 import { REWARDS, formatGold, type MatchReward } from "../model/shop.ts";
-import { CLASH_RULES, isBattleOver, type Action, type Fighter } from "../model/engine.ts";
+import { CLASH_RULES, isBattleOver, ULTIMATE_QTE_KINDS, type Action, type Fighter } from "../model/engine.ts";
+import type { QteChannel } from "./ultimateQteOverlay.ts";
 import { deserializeFighter } from "../model/serialize.ts";
 import type { BattleView } from "../online/matchApi.ts";
 import type { RandomMatch, RandomMatchView } from "../online/randomMatch.ts";
@@ -52,6 +53,7 @@ export class RandomBattleScene extends BattleScene {
   rewardBox: { amount: Phaser.GameObjects.Text; detail: Phaser.GameObjects.Text; balance: Phaser.GameObjects.Text; today: Phaser.GameObjects.Text } | null = null;
   rewardShown = false;
   clashSentRound: number | null = null; // the round we've already mashed for
+  qteSeedPlayed: number | null = null; // the class ultimate QTE we've already played
 
   constructor() {
     super("RandomBattleScene");
@@ -329,6 +331,11 @@ export class RandomBattleScene extends BattleScene {
     const opponentLeft = this.secondsLeft(this.match.opponentDeadline);
     if (opponentLeft !== null) return `Round ${b.round} — Your opponent disconnected. They have ${opponentLeft}s to come back.`;
     if (this.errorMessage) return `Round ${b.round} — ${this.errorMessage}`;
+    const qte = this.match.latest?.ultimateQte;
+    if (qte) {
+      const name = { lava_climb: "Lava Climb", hold_the_line: "Hold the Line", shadow_barrage: "Shadow Barrage", grave_horde: "Grave Horde", workshop_trials: "Workshop Trials" }[qte.kind];
+      return `Round ${b.round} — ${name}! ${this.clashPlaying ? "Go!" : `Waiting for the ${name} to finish…`}`;
+    }
     if (this.match.latest?.clashMsLeft != null) {
       return `Round ${b.round} — Ultimate clash! ${this.clashPlaying ? "Mash SPACE!" : "Waiting for your opponent's mashing…"}`;
     }
@@ -360,6 +367,31 @@ export class RandomBattleScene extends BattleScene {
     });
   }
 
+  // An ultimate with a class QTE fired (Lava Climb, Hold the Line): play our
+  // side in the time the server gives. One browser runs the QTE and reports
+  // the outcome; the other sends its inputs and watches (ultimateQteOverlay.ts).
+  private startUltimateQte(view: RandomMatchView): void {
+    const pending = view.ultimateQte;
+    if (!pending || this.clashPlaying || this.qteSeedPlayed === pending.seed || this.match.qteDeadline === null) return;
+    this.qteSeedPlayed = pending.seed;
+    const timing = ULTIMATE_QTE_KINDS[pending.kind].timing;
+    const total = this.match.qteDeadline - Date.now() - timing.graceMs;
+    const leadIn = Math.max(0, Math.min(timing.leadInMs, total - timing.durationMs));
+    const duration = Math.min(timing.durationMs, total - leadIn);
+    if (duration < 1000) return; // joined too late: the server settles it
+    const match = this.match;
+    const channel: QteChannel = {
+      sendInput: (input) => match.sendQteInput(input),
+      inputs: () => match.qteInputs,
+      sendSnapshot: (snapshot) => match.sendQteSnapshot(snapshot),
+      latestSnapshot: () => match.qteSnapshot,
+    };
+    const qte = { side: pending.mine ? "player" : "cpu", kind: pending.kind } as const;
+    void this.playUltimateQte(qte, { seed: pending.seed, durationMs: duration, leadInMs: leadIn, channel }).then(() => {
+      if (this.sys.isActive()) this.render();
+    });
+  }
+
   private applyView(view: RandomMatchView): void {
     if (!this.scene.isActive()) return;
     const previous = this.battle;
@@ -379,6 +411,7 @@ export class RandomBattleScene extends BattleScene {
     if (justResolved) this.presentRound(before);
     else this.render();
     if (view.clashMsLeft !== null && !view.myClashSent) this.startClash(view.round);
+    if (view.ultimateQte) this.startUltimateQte(view);
     this.showReward(); // the Gold can arrive after the result screen is up
   }
 }

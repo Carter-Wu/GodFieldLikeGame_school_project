@@ -110,6 +110,83 @@ From the team's "Card Design" doc; see `src/model/engine.ts` for the exact rules
   round resolves. The higher press count wins; a tie goes to the round's dice. Only the winner's
   ultimate fires — the loser's is "overpowered" and its meter is still spent. The CPU mashes a
   random 14–26. Rules in `CLASH_RULES` (`engine.ts`), overlay in `src/scenes/ultimateClash.ts`.
+- **Class ultimate QTEs**: when only one side fires its ultimate (no clash) and its class has a
+  QTE, the QTE runs before the round resolves and scales the ultimate's damage
+  (`ULTIMATE_QTES` / `ultimateQteFor` in `engine.ts`). So far:
+  - **Pyromancer — Lava Climb.** A tall tower panel opens over the dimmed board for 7 seconds.
+    The Pyromancer mashes SPACE to make the lava rise faster; the opponent's pixel knight climbs
+    the platforms (← → move, ↑ jump, hold ↑ to jump higher) to stay above it. Caught: Cataclysm
+    ×1.3 (18 → 23). Escaped: ×0.8 (18 → 14). Each tap adds "heat" that fades; the lava's speed
+    has diminishing returns on heat, so mashing harder helps less and less. Tuned with
+    `npm run balance:lava` so an average climber against ~7 taps/s is roughly a coin flip, and
+    not mashing at all almost never wins. Touch screens get on-screen buttons. vs CPU, the CPU
+    climbs with a skill of 0.5–0.8 or mashes 5.5–8.5 taps/s. Rules and physics in
+    `src/model/lavaClimb.ts`, overlay in `src/scenes/lavaClimbQte.ts`. Not part of the
+    tutorial's scripted rounds.
+  - **Guardian — Hold the Line.** A guessing game over three rounds, on a wide panel: the
+    Guardian with a tower shield on the left, two archers on the right, one per lane (HIGH /
+    LOW). Each round both players secretly pick a lane at the same time (↑ / ↓; 3 seconds; the
+    last pick counts) -- the Guardian where to raise the shield, the opponent where to shoot.
+    Then both are revealed: same lane = blocked, different lanes = the arrow gets through. The
+    arrows through set Unbreakable Bastion's multiplier: 0 ×1.3 (14 → 18), 1 ×1.1 (→ 15),
+    2 ×1.0 (→ 14), 3 ×0.8 (→ 11). With two lanes each round is a true 50/50, so neither side is
+    favoured (an earlier real-time version, arrows fired at a shield moved by reaction, made it
+    nearly impossible for the archers). A side that doesn't pick gets a random lane; the CPU
+    always picks at random, which can't be exploited. Online the server settles every round.
+    The whole QTE takes about 17 seconds (3 s "how to play" card, then 3 × (3 s pick + 1.7 s
+    reveal)). Rules in `src/model/holdTheLine.ts`, overlay in `src/scenes/holdTheLineQte.ts`.
+  - **Black Mage — Shadow Barrage.** A wide panel: the Black Mage on the left under a 4-arrow
+    combo, the opponent on the right behind a forcefield. For 10 seconds the Black Mage copies
+    combos (arrow keys); every right key casts a dark sphere, a wrong key restarts the combo,
+    and a finished combo moves on to a new one. Each sphere drops two targets (in its color) in
+    front of the forcefield; clicking / tapping both before that sphere lands (1.5 s) blocks it,
+    otherwise it hits. The share of spheres that hit sets Eclipse's damage multiplier (the heal
+    stays 8): under 50% ×0.8 (14 → 11), 50–68% ×1.0 (14), 68–82% ×1.1 (15), 82%+ ×1.3 (18).
+    Typing outpaces clicking two targets per sphere, so most spheres hit even in a close match;
+    the cutoffs were set with `npm run balance:barrage` so evenly matched players split about
+    evenly between ×1.0 and ×1.1, and a clearly better player on either side moves it a tier.
+    vs CPU, the CPU Black Mage presses a key every 230–380 ms (6% fumbles) and the CPU shield
+    clicks every 300–520 ms. Online the server settles it. Combos and target spots come from the
+    seed. Rules in `src/model/shadowBarrage.ts`, overlay in `src/scenes/shadowBarrageQte.ts`.
+  - **Necromancer — Grave Horde.** The Necromancer types dark words shown one at a time (grave,
+    crypt, wraith... 3–6 letters; Backspace fixes a typo; a tap on the word brings up a phone's
+    keyboard). Each word raises a zombie. The two players see different screens: the
+    Necromancer a side view (the zombie walks from a grave to the opponent), the opponent a
+    dark, first-person screen where each zombie appears somewhere (spread out, never near the
+    last two), facing them, fading in over 0.65 s with a red line across it showing the cut
+    (one of 8 directions, never the same twice running). Once it's fully visible a ring runs
+    down for 0.375 s: drag the mouse / a finger through the zombie along the line (within 35°,
+    passing within 80 px of its middle, at least 60 px long) to cut it down; otherwise it lunges
+    and costs a life. 3 lives. Typing lasts 10 seconds. The opponent's "how to play" card shows
+    a demo: a zombie, the red cut across it, then a white sword line sweeping through it.
+    Survived: Army of the Dead as usual (2 Skeletons, 8 damage). Overwhelmed (all 3 lives lost):
+    +1 Skeleton and +2 damage (3 Skeletons, 10 damage) -- the first QTE that adds damage and
+    summons instead of scaling (`bonuses` in `ULTIMATE_QTE_KINDS`). The window was first a
+    swipe-anywhere 0.75 s, which felt too long; with the fade-in as a warning, 0.375 s makes an
+    even match ~50% overwhelmed (`npm run balance:horde`). vs CPU, the CPU Necromancer types
+    110–190 ms a letter with an occasional typo, and the CPU fighter slashes 650–1150 ms after a
+    zombie starts fading in, with a 10% chance of a wrong slash first. Online the server settles
+    it. Rules in `src/model/graveHorde.ts`, overlays in `src/scenes/graveHordeQte.ts` (the
+    Necromancer's) and `src/scenes/graveHordeFighterQte.ts` (the opponent's).
+  - **Master Craftsman — Workshop Trials.** Both players solve the same three puzzles at the
+    same time, each at their own pace, one try each with a timer per puzzle; the opponent's are
+    the hard versions with less time. Masterpiece's multiplier is 1 + 0.1 per puzzle the
+    Craftsman solves − 0.1 per puzzle the opponent solves (×0.7 – ×1.3; both solve all 3 = ×1.0),
+    and it scales both the damage and the ATK boost (`scalesBoosts`): ×1.3 = 8 damage and ATK +5,
+    ×0.7 = 4 damage and ATK +3.
+    - Gear Train: a top and a bottom gear with a gap (its size shown, "Ø 120"); pick the gears
+      from the tray whose sizes add up to the gap, then FIT. Easy: 3 gears in the tray, the
+      answer is 1–2 of them, 8.5 s. Hard: 5 gears, 2–3 of them, and the bottom gear must turn a
+      given way (meshing gears alternate, so how many you use matters too), 7.5 s.
+    - Blueprint Recall: rivets on a grid flash, then click the same cells and DONE. Easy: 3x3,
+      4 rivets, a 2 s look, 5.5 s to answer. Hard: 4x4, 6 rivets, 1.3 s, 5 s.
+    - Size Sort: click the hex nuts from smallest to largest; a wrong click ends it. Easy: 4
+      nuts at least 22% apart in size, 6.5 s. Hard: 6 nuts only 8% apart, 5.5 s.
+    Every puzzle has exactly one answer, generated from the seed. A ✔ / ✘ shows for 0.8 s after
+    each (the next timer starts after it). The header shows both sides' results and the
+    multiplier so far. vs CPU, the CPU solves easy puzzles 75% of the time and hard ones 55%.
+    Online the server checks every answer. Rules in `src/model/workshopTrials.ts`, overlay in
+    `src/scenes/workshopTrialsQte.ts`.
 - **Elements and statuses**: fire / water / electric affinity; Burn, Poison (stacks), Wet
   (electric +50%, fire −50% and dries), Acid (−DEF/ER), Slow, Blind (half damage). Water puts
   out Burn; Burn can't catch on a Wet target.

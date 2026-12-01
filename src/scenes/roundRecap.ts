@@ -18,11 +18,12 @@ import Phaser from "phaser";
 import { CARD_ICON_KEY } from "../phaserIcons.ts";
 import { playSfx } from "../fx/sound.ts";
 import { MODIFIER_MODE } from "../model/effects.ts";
-import { STATUS_LABEL, type PlayRecord, type TurnRecord } from "../model/engine.ts";
+import { STATUS_LABEL, describeQteBonus, type PlayRecord, type TurnRecord } from "../model/engine.ts";
 import { COLORS, TEXT, FONT_FAMILY, GAME_WIDTH } from "./theme.ts";
 import { actionFace, drawCardFace } from "./cardFace.ts";
 import { burstParticles, fmt, hex, projectile, tween, wait, type PanelRect, type RecapRun } from "./recapUtil.ts";
 import { playUltimate } from "./ultimateFx.ts";
+import { qteRecapText } from "./ultimateQteOverlay.ts";
 
 const CARD_W = 124; // caption offset from the slot's center
 const SKIP_SPEED = 6;
@@ -129,6 +130,7 @@ export async function playRoundRecap(scene: RecapCapableScene, recap: RoundRecap
 
   await roundBanner(run);
   if (recap.sides.player.turn.clash && recap.sides.cpu.turn.clash) await clashBanner(run);
+  for (const key of ["player", "cpu"] as const) if (recap.sides[key].turn.ultimateQte) await ultimateQteBanner(run, key);
 
   // Same order the engine resolved things in.
   const keys: Key[] = ["player", "cpu"];
@@ -225,6 +227,40 @@ async function clashBanner(run: RoundRecapRun): Promise<void> {
     scene.add.text(110, 44, cpu.who, style(15, TEXT.body)).setOrigin(0.5),
     scene.add
       .text(0, 92, `${mine.won ? player.ultimateName : cpu.ultimateName} wins the clash`, style(20, win))
+      .setOrigin(0.5),
+  ]);
+  layer.add(banner);
+  playSfx("cutin");
+  await tween(run, { targets: banner, alpha: 1, duration: 200 });
+  await wait(run, 1100);
+  await tween(run, { targets: banner, alpha: 0, duration: 180 });
+  banner.destroy(true);
+}
+
+// A class ultimate QTE ran (Lava Climb, Hold the Line): how it went and the
+// multiplier it put on the ultimate.
+async function ultimateQteBanner(run: RoundRecapRun, key: "player" | "cpu"): Promise<void> {
+  const { scene, recap, layer } = run;
+  const side = recap.sides[key];
+  const qte = side.turn.ultimateQte!;
+  const cx = recap.centerX ?? GAME_WIDTH / 2;
+  const cy = recap.stage.y + recap.stage.h / 2;
+  const style = (size: number, color: string): Phaser.Types.GameObjects.Text.TextStyle => ({
+    fontFamily: FONT_FAMILY,
+    fontSize: `${size}px`,
+    fontStyle: "800",
+    color,
+    stroke: "#000000",
+    strokeThickness: 6,
+  });
+  const words = qteRecapText(qte.kind, qte.outcome);
+  const color = words.tone === "boost" ? "#ffb27a" : words.tone === "weaken" ? "#bcd6ff" : TEXT.white;
+  const banner = scene.add.container(cx, cy).setAlpha(0);
+  banner.add([
+    scene.add.text(0, -58, words.title, style(24, TEXT.white)).setOrigin(0.5),
+    scene.add.text(0, 0, words.line, style(36, color)).setOrigin(0.5),
+    scene.add
+      .text(0, 56, `${side.ultimateName} ${qte.bonus ? describeQteBonus(qte.bonus) : `×${qte.multiplier.toFixed(1)}`}`, style(24, words.tone === "boost" ? "#ffe9a8" : TEXT.muted))
       .setOrigin(0.5),
   ]);
   layer.add(banner);
