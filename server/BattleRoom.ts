@@ -12,12 +12,65 @@ import {
   clampClashCount,
   createBattle,
   fromClientAction,
+  isQteOutcome,
   isUltimateClash,
+  runnerFavoredOutcome,
+  ultimateQteFor,
+  ULTIMATE_QTE_KINDS,
   passAction,
   resolveRound,
   isBattleOver,
 } from "../src/model/engine.ts";
-import type { Action, Battle, ClientAction, Fighter } from "../src/model/engine.ts";
+import type { Action, Battle, ClientAction, Fighter, UltimateQte, UltimateQteOutcome } from "../src/model/engine.ts";
+import { isClimbSnapshot, randomSeed, LAVA_CLIMB_RULES } from "../src/model/lavaClimb.ts";
+import {
+  hitsIn,
+  isLinePick,
+  outcomeForHits,
+  pickClosesAt,
+  settleRound,
+  HOLD_THE_LINE_RULES,
+  type LineRound,
+} from "../src/model/holdTheLine.ts";
+import {
+  barrageOutcome,
+  barrageSnapshotOf,
+  clickTarget,
+  createBarrage,
+  isBarrageInput,
+  isBarrageOver,
+  pressKey,
+  settleSpheres,
+  BARRAGE_INPUT_WINDOW,
+  BARRAGE_SETTLE_DELAY_MS,
+  SHADOW_BARRAGE_RULES,
+  type Barrage,
+} from "../src/model/shadowBarrage.ts";
+import {
+  createHorde,
+  finishWord,
+  hordeSnapshotOf,
+  isHordeInput,
+  isHordeOver,
+  segmentOf,
+  settleAttacks,
+  slash,
+  HORDE_SETTLE_DELAY_MS,
+  GRAVE_HORDE_RULES,
+  type Horde,
+} from "../src/model/graveHorde.ts";
+import {
+  answer as answerPuzzle,
+  createTrials,
+  isTrialsDone,
+  isWorkshopInput,
+  solvedCount,
+  timeOut,
+  workshopOutcome,
+  WORKSHOP_RULES,
+  type Trials,
+  type WorkshopSnapshot,
+} from "../src/model/workshopTrials.ts";
 import { findClassById } from "../src/model/catalog.ts";
 import { buildDeckFromList, validateDeckList, type DeckListEntry } from "../src/model/decks.ts";
 import { serializeFighter } from "../src/model/serialize.ts";
@@ -53,6 +106,80 @@ interface PendingClash {
   note: string | undefined; // the resolve note to keep for when it resolves
 }
 
+// One player's ultimate fired its class QTE (ULTIMATE_QTES). The round
+// waits for it. Who settles it is ULTIMATE_QTE_KINDS[kind].runner:
+// - a browser (Lava Climb: the climber's). The other one's inputs ("qteIn")
+//   are checked here and relayed to it, and its snapshots ("qteSnap") are
+//   relayed back; a snapshot with an outcome settles the multiplier. The
+//   runner's browser is trusted with the outcome -- fine for this project;
+//   a server-side re-simulation would be the fix if it ever matters -- but
+//   the outcome that favours the runner only counts once the full time
+//   could have run.
+// - the server (Hold the Line): both send their pick for each round
+//   ("qteIn"); when a round's picks close the server settles it (a missing
+//   pick = a random lane) and sends both players the results ("qteSnap").
+// - the server (Shadow Barrage): the Black Mage sends keys and the shield
+//   clicks ("qteIn"), each stamped with its own time; the server plays them
+//   into its copy of the barrage, lands the spheres on a short tick, and
+//   sends both players a snapshot ("qteSnap") whenever something changed.
+// - the server (Workshop Trials): each player sends their answer to each
+//   puzzle; the server checks it (the puzzles come from the seed), fails
+//   puzzles whose time runs out, and sends both players the results.
+// - the server (Grave Horde): the same, with the Necromancer's finished words
+//   (checked against the seed's words) and the fighter's slashes.
+// No outcome in time = no multiplier.
+interface PendingQte {
+  qte: UltimateQte;
+  seed: number;
+  startedAt: number;
+  endsAt: number;
+  timer: Delayed;
+  inputs: number; // inputs relayed so far (Lava Climb: the highest tap total)
+  note: string | undefined;
+  line: PendingLine | null; // Hold the Line, run here
+  barrage: PendingBarrage | null; // Shadow Barrage, run here
+  horde: PendingHorde | null; // Grave Horde, run here
+  workshop: PendingWorkshop | null; // Workshop Trials, run here
+}
+
+interface PendingWorkshop {
+  craftsman: Trials; // the easy puzzles
+  opponent: Trials; // the hard ones
+  playStart: number;
+  lastInputT: Map<Seat, number>;
+  ticker: Delayed;
+  finishing: boolean;
+}
+
+interface PendingHorde {
+  state: Horde;
+  playStart: number;
+  lastInputT: Map<Seat, number>;
+  ticker: Delayed;
+  finishing: boolean;
+}
+
+interface PendingBarrage {
+  state: Barrage;
+  playStart: number; // when casting starts (after the lead-in)
+  lastInputT: Map<Seat, number>; // each seat's last input time, to keep them in order
+  ticker: Delayed;
+  finishing: boolean;
+}
+
+// How often the server lands Shadow Barrage spheres and checks for the end.
+const BARRAGE_TICK_MS = 50;
+
+interface PendingLine {
+  picks: Array<{ shield: number | null; shot: number | null }>; // per round
+  rounds: LineRound[]; // settled so far
+  timers: Delayed[];
+}
+
+// Hold the Line: picks sent right at the end of the window still count if
+// they arrive within this long.
+const LINE_PICK_SLACK_MS = 300;
+
 // No ambiguous characters (0/O, 1/I) so a code read out loud still works.
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 5;
@@ -83,6 +210,7 @@ export class BattleRoom extends Room {
   private rematchTimer: Delayed | null = null;
   private forfeitBy: Seat | null = null; // who left mid-battle, if anyone
   private clash: PendingClash | null = null;
+  private pendingQte: PendingQte | null = null;
 
   // Runs before onJoin: check the Supabase login and the chosen deck.
   async onAuth(_client: Client, options: JoinOptions) {
@@ -151,6 +279,7 @@ export class BattleRoom extends Room {
       seat.clashCount = null;
     }
     this.stopClash();
+    this.stopQte();
     this.stopRematchTimer();
     this.startTurnTimer();
     this.sendViews();
@@ -186,6 +315,36 @@ export class BattleRoom extends Room {
       if (this.seats.every((s) => s.clashCount !== null)) this.finishClash();
       else this.sendViews();
     });
+    // Class ultimate QTE input: a pick for the server to settle (Hold the
+    // Line), or the non-runner's input, checked and relayed to the runner.
+    this.onMessage("qteIn", (client, message: unknown) => {
+      const pending = this.pendingQte;
+      const seat = this.seatOf(client);
+      if (!pending || !seat) return;
+      if (pending.line) return this.takeLinePick(pending, pending.line, seat, message);
+      if (pending.barrage) return this.takeBarrageInput(pending, pending.barrage, seat, message);
+      if (pending.horde) return this.takeHordeInput(pending, pending.horde, seat, message);
+      if (pending.workshop) return this.takeWorkshopInput(pending, pending.workshop, seat, message);
+      if (seat === this.runnerSeat(pending)) return;
+      const input = this.checkQteInput(pending, message);
+      if (input) this.runnerSeat(pending)?.client.send("qteIn", input);
+    });
+    // Class ultimate QTE: the runner's snapshot, relayed back; one with an
+    // outcome ends it.
+    this.onMessage("qteSnap", (client, snapshot: unknown) => {
+      const pending = this.pendingQte;
+      const seat = this.seatOf(client);
+      if (!pending || pending.line || pending.barrage || pending.horde || pending.workshop || !seat || seat !== this.runnerSeat(pending)) return;
+      const { kind } = pending.qte;
+      if (kind !== "lava_climb" || !isClimbSnapshot(snapshot)) return;
+      this.otherSeat(seat)?.client.send("qteSnap", snapshot);
+      const outcome = (snapshot as { outcome: unknown }).outcome;
+      if (!isQteOutcome(kind, outcome)) return;
+      // The runner's own win only counts once the full time could have run.
+      const { leadInMs, durationMs } = ULTIMATE_QTE_KINDS[kind].timing;
+      if (outcome === runnerFavoredOutcome(kind) && Date.now() - pending.startedAt < leadInMs + durationMs - 1500) return;
+      this.finishQte(outcome);
+    });
     // Rematch: once both press it before the window closes, a new battle starts.
     this.onMessage("rematch", (client) => {
       const seat = this.seatOf(client);
@@ -200,17 +359,24 @@ export class BattleRoom extends Room {
   // "opponent has chosen".
   private resolveIfReady(note?: string) {
     const [p1, p2] = this.seats as [Seat, Seat];
-    if (!this.battle || !p1.pick || !p2.pick || this.clash) return this.sendViews();
+    if (!this.battle || !p1.pick || !p2.pick || this.clash || this.pendingQte) return this.sendViews();
 
     // Both fired their ultimate: hold the round for the mash QTE first.
     if (isUltimateClash(p1.pick, p2.pick)) return this.startClash(note);
+    // One fired an ultimate with a class QTE: hold the round for that.
+    const qte = ultimateQteFor(this.battle, p1.pick, p2.pick);
+    if (qte) return this.startQte(qte, note);
     this.finishRound(null, note);
   }
 
-  private finishRound(counts: { playerCount: number; cpuCount: number } | null, note?: string) {
+  private finishRound(
+    counts: { playerCount: number; cpuCount: number } | null,
+    note?: string,
+    qte: (UltimateQte & { outcome: UltimateQteOutcome }) | null = null
+  ) {
     const [p1, p2] = this.seats as [Seat, Seat];
     if (!this.battle || !p1.pick || !p2.pick) return;
-    resolveRound(this.battle, p1.pick, p2.pick, counts);
+    resolveRound(this.battle, p1.pick, p2.pick, counts, qte);
     if (note) this.battle.log.unshift(note);
     p1.pick = p2.pick = null;
     if (isBattleOver(this.battle)) {
@@ -263,6 +429,267 @@ export class BattleRoom extends Room {
   private stopClash() {
     this.clash?.timer.clear();
     this.clash = null;
+  }
+
+  // Lead-in + the QTE + grace for the runner's outcome to arrive (a fallback
+  // when the server runs it: it finishes on its own before then).
+  private startQte(qte: UltimateQte, note?: string) {
+    this.stopTurnTimer();
+    const info = ULTIMATE_QTE_KINDS[qte.kind];
+    const { leadInMs, durationMs, graceMs } = info.timing;
+    const ms = leadInMs + durationMs + graceMs + (info.runner === "server" ? 3000 : 0);
+    const now = Date.now();
+    const pending: PendingQte = {
+      qte,
+      seed: randomSeed(),
+      startedAt: now,
+      endsAt: now + ms,
+      timer: this.clock.setTimeout(() => this.finishQte(null), ms),
+      inputs: 0,
+      note,
+      line: null,
+      barrage: null,
+      horde: null,
+      workshop: null,
+    };
+    if (qte.kind === "hold_the_line") pending.line = this.startLine(pending);
+    if (qte.kind === "shadow_barrage") pending.barrage = this.startBarrage(pending);
+    if (qte.kind === "grave_horde") pending.horde = this.startHorde(pending);
+    if (qte.kind === "workshop_trials") pending.workshop = this.startWorkshop(pending);
+    this.pendingQte = pending;
+    this.sendViews();
+  }
+
+  // Hold the Line: settle each round when its picks close, then finish once
+  // the last reveal (and the result banner) has played in the browsers.
+  private startLine(pending: PendingQte): PendingLine {
+    const R = HOLD_THE_LINE_RULES;
+    const line: PendingLine = {
+      picks: Array.from({ length: R.rounds }, () => ({ shield: null, shot: null })),
+      rounds: [],
+      timers: [],
+    };
+    for (let round = 0; round < R.rounds; round++) {
+      const at = R.leadInMs + pickClosesAt(round) + LINE_PICK_SLACK_MS;
+      line.timers.push(
+        this.clock.setTimeout(() => {
+          if (this.pendingQte !== pending) return;
+          const { shield, shot } = line.picks[round]!;
+          line.rounds.push(settleRound(shield, shot));
+          for (const seat of this.seats) seat.client.send("qteSnap", { rounds: line.rounds });
+          if (line.rounds.length === R.rounds) {
+            const outcome = outcomeForHits(hitsIn(line.rounds));
+            line.timers.push(this.clock.setTimeout(() => this.finishQte(outcome), R.revealMs + 1200));
+          }
+        }, at)
+      );
+    }
+    return line;
+  }
+
+  // Shadow Barrage: land spheres every tick; when it's over, let the result
+  // banner play in the browsers, then resolve.
+  private startBarrage(pending: PendingQte): PendingBarrage {
+    const barrage: PendingBarrage = {
+      state: createBarrage(pending.seed),
+      playStart: pending.startedAt + SHADOW_BARRAGE_RULES.leadInMs,
+      lastInputT: new Map(),
+      ticker: this.clock.setInterval(() => {
+        if (this.pendingQte !== pending || barrage.finishing) return;
+        const t = Date.now() - barrage.playStart - BARRAGE_SETTLE_DELAY_MS;
+        if (settleSpheres(barrage.state, t).length > 0) this.sendBarrage(barrage);
+        if (isBarrageOver(barrage.state, t)) {
+          barrage.finishing = true;
+          this.sendBarrage(barrage);
+          const outcome = barrageOutcome(barrage.state);
+          barrage.ticker.clear();
+          pending.timer.clear();
+          pending.timer = this.clock.setTimeout(() => this.finishQte(outcome), 1800);
+        }
+      }, BARRAGE_TICK_MS),
+      finishing: false,
+    };
+    return barrage;
+  }
+
+  // Shadow Barrage: a key from the Black Mage or a click from the shield, at
+  // the time the player stamped on it if that's close to the server's clock.
+  private takeBarrageInput(pending: PendingQte, barrage: PendingBarrage, seat: Seat, message: unknown) {
+    if (!isBarrageInput(message) || barrage.finishing) return;
+    const now = Date.now() - barrage.playStart;
+    const inWindow = message.t >= now - BARRAGE_INPUT_WINDOW.past && message.t <= now + BARRAGE_INPUT_WINDOW.future;
+    const t = Math.max(inWindow ? message.t : now, barrage.lastInputT.get(seat) ?? -Infinity);
+    barrage.lastInputT.set(seat, t);
+    const isMage = seat === this.casterSeat(pending.qte);
+    let changed = false;
+    if ("key" in message) {
+      if (isMage) changed = pressKey(barrage.state, message.key, t) !== "ignored";
+    } else if (!isMage) {
+      changed = clickTarget(barrage.state, message.sphere, message.which, t);
+    }
+    if (changed) this.sendBarrage(barrage);
+  }
+
+  // Workshop Trials: fail puzzles whose time is up; once both sides are
+  // done, let the banner play, then resolve.
+  private startWorkshop(pending: PendingQte): PendingWorkshop {
+    const workshop: PendingWorkshop = {
+      craftsman: createTrials(pending.seed, "easy"),
+      opponent: createTrials(pending.seed, "hard"),
+      playStart: pending.startedAt + WORKSHOP_RULES.leadInMs,
+      lastInputT: new Map(),
+      ticker: this.clock.setInterval(() => {
+        if (this.pendingQte !== pending || workshop.finishing) return;
+        // A little slack past each deadline for an answer still on its way.
+        const t = Date.now() - workshop.playStart - 400;
+        const a = timeOut(workshop.craftsman, t);
+        const b = timeOut(workshop.opponent, t);
+        if (a || b) this.sendWorkshop(workshop);
+        this.finishWorkshopIfDone(pending, workshop);
+      }, 100),
+      finishing: false,
+    };
+    return workshop;
+  }
+
+  private takeWorkshopInput(pending: PendingQte, workshop: PendingWorkshop, seat: Seat, message: unknown) {
+    if (!isWorkshopInput(message) || workshop.finishing) return;
+    const now = Date.now() - workshop.playStart;
+    const inWindow = message.t >= now - BARRAGE_INPUT_WINDOW.past && message.t <= now + BARRAGE_INPUT_WINDOW.future;
+    const t = Math.max(inWindow ? message.t : now, workshop.lastInputT.get(seat) ?? -Infinity);
+    workshop.lastInputT.set(seat, t);
+    const trials = seat === this.casterSeat(pending.qte) ? workshop.craftsman : workshop.opponent;
+    if (answerPuzzle(trials, message.puzzle, message.answer, t) === null) return;
+    this.sendWorkshop(workshop);
+    this.finishWorkshopIfDone(pending, workshop);
+  }
+
+  private finishWorkshopIfDone(pending: PendingQte, workshop: PendingWorkshop) {
+    if (workshop.finishing || !isTrialsDone(workshop.craftsman) || !isTrialsDone(workshop.opponent)) return;
+    workshop.finishing = true;
+    workshop.ticker.clear();
+    const outcome = workshopOutcome(solvedCount(workshop.craftsman), solvedCount(workshop.opponent));
+    this.sendWorkshop(workshop, outcome);
+    pending.timer.clear();
+    pending.timer = this.clock.setTimeout(() => this.finishQte(outcome), 2000);
+  }
+
+  private sendWorkshop(workshop: PendingWorkshop, outcome: WorkshopSnapshot["outcome"] = null) {
+    const snapshot: WorkshopSnapshot = {
+      t: Math.round(Date.now() - workshop.playStart),
+      craftsman: [...workshop.craftsman.results],
+      opponent: [...workshop.opponent.results],
+      outcome,
+    };
+    for (const seat of this.seats) seat.client.send("qteSnap", snapshot);
+  }
+
+  // Grave Horde: land attacks every tick; when it's over (overwhelmed, or
+  // every zombie has attacked after typing time), let the banner play, then resolve.
+  private startHorde(pending: PendingQte): PendingHorde {
+    const horde: PendingHorde = {
+      state: createHorde(pending.seed),
+      playStart: pending.startedAt + GRAVE_HORDE_RULES.leadInMs,
+      lastInputT: new Map(),
+      ticker: this.clock.setInterval(() => {
+        if (this.pendingQte !== pending || horde.finishing) return;
+        const t = Date.now() - horde.playStart - HORDE_SETTLE_DELAY_MS;
+        if (settleAttacks(horde.state, t).length > 0) this.sendHorde(horde);
+        if (isHordeOver(horde.state, t) && horde.state.outcome) {
+          horde.finishing = true;
+          this.sendHorde(horde);
+          const outcome = horde.state.outcome;
+          horde.ticker.clear();
+          pending.timer.clear();
+          pending.timer = this.clock.setTimeout(() => this.finishQte(outcome), 1800);
+        }
+      }, BARRAGE_TICK_MS),
+      finishing: false,
+    };
+    return horde;
+  }
+
+  // Grave Horde: a finished word from the Necromancer or a slash from the
+  // fighter, at the time the player stamped on it if that's close to the
+  // server's clock.
+  private takeHordeInput(pending: PendingQte, horde: PendingHorde, seat: Seat, message: unknown) {
+    if (!isHordeInput(message) || horde.finishing) return;
+    const now = Date.now() - horde.playStart;
+    const inWindow = message.t >= now - BARRAGE_INPUT_WINDOW.past && message.t <= now + BARRAGE_INPUT_WINDOW.future;
+    const t = Math.max(inWindow ? message.t : now, horde.lastInputT.get(seat) ?? -Infinity);
+    horde.lastInputT.set(seat, t);
+    const isNecro = seat === this.casterSeat(pending.qte);
+    let changed = false;
+    if ("word" in message) {
+      if (isNecro) changed = finishWord(horde.state, message.word, message.text, t);
+    } else if (!isNecro) {
+      changed = slash(horde.state, segmentOf(message.slash), t) !== null;
+    }
+    if (changed) this.sendHorde(horde);
+  }
+
+  private sendHorde(horde: PendingHorde) {
+    const snapshot = hordeSnapshotOf(horde.state, Date.now() - horde.playStart);
+    for (const seat of this.seats) seat.client.send("qteSnap", snapshot);
+  }
+
+  private sendBarrage(barrage: PendingBarrage) {
+    const snapshot = barrageSnapshotOf(barrage.state, Date.now() - barrage.playStart);
+    for (const seat of this.seats) seat.client.send("qteSnap", snapshot);
+  }
+
+  // Hold the Line: a pick for the round still open (the last one counts).
+  private takeLinePick(pending: PendingQte, line: PendingLine, seat: Seat, message: unknown) {
+    if (!isLinePick(message)) return;
+    if (message.round !== line.rounds.length || message.round >= HOLD_THE_LINE_RULES.rounds) return;
+    if (Date.now() - pending.startedAt < HOLD_THE_LINE_RULES.leadInMs - LINE_PICK_SLACK_MS) return;
+    const picks = line.picks[message.round]!;
+    if (seat === this.casterSeat(pending.qte)) picks.shield = message.lane;
+    else picks.shot = message.lane;
+  }
+
+  // The non-runner's input, if it's plausible: what gets relayed, or null.
+  private checkQteInput(pending: PendingQte, message: unknown): object | null {
+    const { kind } = pending.qte;
+    const elapsed = Math.max(0, Date.now() - pending.startedAt - ULTIMATE_QTE_KINDS[kind].timing.leadInMs);
+    if (kind === "lava_climb") {
+      // The Pyromancer's running tap total, no faster than a human could mash.
+      const total = Math.floor(Number((message as { total?: unknown })?.total));
+      if (!Number.isFinite(total) || total <= pending.inputs) return null;
+      const most = Math.ceil((LAVA_CLIMB_RULES.maxTapRate * elapsed) / 1000) + 3;
+      pending.inputs = Math.max(pending.inputs, Math.min(total, most));
+      return { total: pending.inputs };
+    }
+    return null;
+  }
+
+  private finishQte(outcome: UltimateQteOutcome | null) {
+    const pending = this.pendingQte;
+    if (!pending) return;
+    this.stopQte();
+    this.finishRound(null, pending.note, outcome ? { ...pending.qte, outcome } : null);
+  }
+
+  private stopQte() {
+    this.pendingQte?.timer.clear();
+    for (const t of this.pendingQte?.line?.timers ?? []) t.clear();
+    this.pendingQte?.barrage?.ticker.clear();
+    this.pendingQte?.horde?.ticker.clear();
+    this.pendingQte?.workshop?.ticker.clear();
+    this.pendingQte = null;
+  }
+
+  // The seat whose ultimate the QTE is for.
+  private casterSeat(qte: UltimateQte): Seat | undefined {
+    return qte.side === "player" ? this.seats[0] : this.seats[1];
+  }
+
+  // The seat whose browser runs the QTE (none when the server runs it).
+  private runnerSeat(pending: PendingQte): Seat | undefined {
+    const { runner } = ULTIMATE_QTE_KINDS[pending.qte.kind];
+    if (runner === "server") return undefined;
+    const caster = this.casterSeat(pending.qte);
+    return runner === "caster" ? caster : this.otherSeat(caster);
   }
 
   private stopTurnTimer() {
@@ -333,6 +760,7 @@ export class BattleRoom extends Room {
     }
     this.stopTurnTimer();
     this.stopClash();
+    this.stopQte();
     const other = this.otherSeat(seat);
     if (other) {
       this.battle.winner = this.fighterOf(other);
@@ -438,6 +866,14 @@ export class BattleRoom extends Room {
         reward: seat.reward,
         clashMsLeft: this.clash ? Math.max(0, this.clash.endsAt - now) : null,
         myClashSent: seat.clashCount !== null,
+        ultimateQte: this.pendingQte
+          ? {
+              kind: this.pendingQte.qte.kind,
+              seed: this.pendingQte.seed,
+              mine: this.casterSeat(this.pendingQte.qte) === seat,
+              msLeft: Math.max(0, this.pendingQte.endsAt - now),
+            }
+          : null,
       } satisfies RandomMatchView);
     }
   }
