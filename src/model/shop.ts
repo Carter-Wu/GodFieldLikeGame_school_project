@@ -3,7 +3,7 @@
 // supabase/migrations/*_rewards_and_unlocks.sql, which is what actually
 // charges and pays -- change both together.
 //
-// Every player owns Guardian. Owning a class gives its starter deck and its
+// Every player owns Guardian and Pyromancer (FREE_CLASS_IDS). Owning a class gives its starter deck and its
 // normal cards; its rare and legend cards are bought one by one or from a
 // card pack, and a custom deck can only use cards the player owns. Admins
 // own everything.
@@ -23,11 +23,12 @@ export const REWARDS = {
 // The day for the daily cap and the first-win bonus.
 export const REWARD_TIME_ZONE = "America/New_York";
 
-export const FREE_CLASS_ID = "guardian";
+// Classes every player owns from the start (unlocks_for in the migrations).
+export const FREE_CLASS_IDS: readonly string[] = ["guardian", "pyromancer"];
 
 export const CLASS_PRICES: Readonly<Record<string, number>> = {
   guardian: 0,
-  pyromancer: 1500,
+  pyromancer: 0,
   black_mage: 1500,
   craftsman: 2000,
   necromancer: 2500,
@@ -63,7 +64,7 @@ export interface MatchReward {
 // null = no economy (offline / not logged in): everything is open.
 export function ownsClass(economy: Economy | null, classId: string): boolean {
   if (!economy || economy.admin) return true;
-  return classId === FREE_CLASS_ID || economy.classes.includes(classId);
+  return FREE_CLASS_IDS.includes(classId) || economy.classes.includes(classId);
 }
 
 export function cardPrice(card: Pick<CatalogCardEntry, "props"> | null | undefined): number | null {

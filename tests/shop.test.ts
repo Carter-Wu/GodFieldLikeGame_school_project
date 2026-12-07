@@ -1,4 +1,4 @@
-// Unlock rules (src/model/shop.ts): Guardian is free, normal cards come with
+// Unlock rules (src/model/shop.ts): Guardian and Pyromancer are free, normal cards come with
 // the class, rare / legend cards have to be bought, admins own everything,
 // and the "Win: +N G" preview respects the first-win bonus and the daily cap.
 // The database functions charge and pay with the same numbers
@@ -25,9 +25,11 @@ beforeAll(() => {
 });
 
 describe("class ownership", () => {
-  it("every player owns Guardian and nothing else to start", () => {
+  it("every player owns Guardian and Pyromancer and nothing else to start", () => {
     expect(ownsClass(player(), "guardian")).toBe(true);
     expect(ownsClass(player({ classes: [] }), "guardian")).toBe(true);
+    expect(ownsClass(player({ classes: [] }), "pyromancer")).toBe(true);
+    expect(ownsClass(player(), "black_mage")).toBe(false);
     expect(ownsClass(player(), "necromancer")).toBe(false);
     expect(ownsClass(player({ classes: ["guardian", "necromancer"] }), "necromancer")).toBe(true);
   });
@@ -37,9 +39,10 @@ describe("class ownership", () => {
     expect(ownsClass(null, "necromancer")).toBe(true);
   });
 
-  it("every class has a price, Guardian is free", () => {
+  it("every class has a price, Guardian and Pyromancer are free", () => {
     for (const id of ["guardian", "pyromancer", "black_mage", "craftsman", "necromancer"]) findClassById(id);
     expect(CLASS_PRICES["guardian"]).toBe(0);
+    expect(CLASS_PRICES["pyromancer"]).toBe(0);
     expect(CLASS_PRICES["necromancer"]).toBe(2500);
   });
 });

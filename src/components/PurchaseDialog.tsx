@@ -2,7 +2,7 @@ import { useRef, useState, type ReactElement } from "react";
 import { formatGold } from "../model/shop.ts";
 
 export interface PurchaseDialogProps {
-  title: string; // e.g. "Unlock Pyromancer for 1,500 G?"
+  title: string; // e.g. "Unlock Black Mage for 1,500 G?"
   price: number;
   gold: number; // current balance
   confirmLabel?: string;
