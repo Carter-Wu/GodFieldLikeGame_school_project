@@ -252,7 +252,7 @@ const cardRows: CatalogRows["cards"] = [
     props: { cost: 2, damageType: MAGIC, mode: PERCENT, amount: 0.5, stacking: STACKING.STACKABLE, duration: 2 },
   },
   { id: "second_wind", name: "Second Wind", category: BUFF, props: { cost: 1, effects: [energyRegen(FLAT, 2)], duration: 3 } },
-  { id: "iron_skin", name: "Iron Skin", category: BUFF, props: { cost: 2, effects: [statModifier("def", FLAT, 4)], duration: 3 } },
+  { id: "iron_skin", name: "Iron Skin", category: BUFF, props: { cost: 2, effects: [statModifier("def", FLAT, 2)], duration: 3 } },
   { id: "purify", name: "Purify", category: BUFF, props: { cost: 3, effects: [cleanse(), heal(2)], duration: 1 } },
   { id: "taunt", name: "Taunt", category: DEBUFF, props: { cost: 1, effects: [meterSiphon(5)], duration: 1 } },
   {
